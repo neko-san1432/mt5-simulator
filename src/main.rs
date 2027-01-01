@@ -76,4 +76,18 @@ mod tests {
         assert_eq!(bars[0].close, 2649.0);
         assert_eq!(bars[0].tick_volume, 3);
     }
+
+    #[test]
+    fn margin_and_free_margin_use_symbol_effective_leverage() {
+        let specs = SymbolSpecs::sample_xauusd(); // contract_size=100, symbol_leverage=100
+        let m = specs.margin_for(0.10, 2650.0);
+        // (0.10 * 100 * 2650) / 100 = 265.0
+        assert!((m - 265.0).abs() < 1e-6);
+
+        let mut acc = AccountState::new(10_000.0);
+        acc.open_position(OrderSide::Buy, 0.10, 2650.0, None, None, 100);
+        let tick = Tick { time_msc: 100_000, bid: 2650.0, ask: 2650.2, volume: 1.0 };
+        assert!((acc.used_margin(&specs) - 265.0).abs() < 1e-6);
+        assert!((acc.free_margin(&specs, tick) - 9_735.0).abs() < 1e-6);
+    }
 }

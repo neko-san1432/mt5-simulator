@@ -69,6 +69,14 @@ pub struct SymbolSpecs {
     #[serde(default)]
     pub leverage: u32,
     #[serde(default)]
+    pub symbol_leverage: f64,
+    #[serde(default)]
+    pub margin_per_lot: f64,
+    #[serde(default)]
+    pub margin_initial: f64,
+    #[serde(default)]
+    pub margin_maintenance: f64,
+    #[serde(default)]
     pub swap_long: f64,
     #[serde(default)]
     pub swap_short: f64,
@@ -94,6 +102,10 @@ impl SymbolSpecs {
             currency_base: "XAU".to_string(),
             currency_margin: "USD".to_string(),
             leverage: 500,
+            symbol_leverage: 100.0,
+            margin_per_lot: 2642.50,
+            margin_initial: 0.0,
+            margin_maintenance: 0.0,
             swap_long: -24.5,
             swap_short: 8.2,
             stops_level: 0,
@@ -114,6 +126,27 @@ impl SymbolSpecs {
 
     pub fn format_price(&self, price: f64) -> String {
         format!("{:.*}", self.digits as usize, price)
+    }
+
+    pub fn effective_leverage(&self) -> f64 {
+        if self.symbol_leverage > 0.0 {
+            self.symbol_leverage
+        } else if self.leverage > 0 {
+            self.leverage as f64
+        } else {
+            1.0
+        }
+    }
+
+    pub fn margin_for(&self, lots: f64, price: f64) -> f64 {
+        let lev = self.effective_leverage();
+        if self.contract_size > 0.0 && price > 0.0 && lev > 0.0 {
+            (lots * self.contract_size * price) / lev
+        } else if self.margin_per_lot > 0.0 {
+            lots * self.margin_per_lot
+        } else {
+            0.0
+        }
     }
 }
 
@@ -346,6 +379,17 @@ impl AccountState {
 
     pub fn equity(&self, specs: &SymbolSpecs, tick: Tick) -> f64 {
         self.balance + self.floating_pnl(specs, tick)
+    }
+
+    pub fn used_margin(&self, specs: &SymbolSpecs) -> f64 {
+        self.positions
+            .iter()
+            .map(|p| specs.margin_for(p.lots, p.entry_price))
+            .sum()
+    }
+
+    pub fn free_margin(&self, specs: &SymbolSpecs, tick: Tick) -> f64 {
+        self.equity(specs, tick) - self.used_margin(specs)
     }
 
     pub fn realized_pnl(&self) -> f64 {

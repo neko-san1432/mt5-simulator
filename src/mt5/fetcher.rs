@@ -390,6 +390,26 @@ def main():
             emit({{"event": "error", "msg": f"symbol_info('{{symbol}}') returned None", "trace": f"last_error={{mt5.last_error()}}"}})
             return
 
+        margin_per_lot = 0.0
+        symbol_leverage = 0.0
+        try:
+            ref_price = float(info.ask) if float(info.ask) > 0 else float(info.bid)
+            if ref_price <= 0:
+                tick_now = mt5.symbol_info_tick(symbol)
+                if tick_now is not None:
+                    ref_price = float(tick_now.ask) if float(tick_now.ask) > 0 else float(tick_now.bid)
+            if ref_price > 0 and float(info.trade_contract_size) > 0:
+                calc_m = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, symbol, 1.0, ref_price)
+                if calc_m is not None and float(calc_m) > 0:
+                    margin_per_lot = float(calc_m)
+                    notional = float(info.trade_contract_size) * ref_price
+                    symbol_leverage = round(notional / margin_per_lot, 2)
+                    emit({{"event": "log", "msg": f"order_calc_margin(1 lot @ {{ref_price}}) = {{margin_per_lot:.2f}} -> effective symbol leverage = 1:{{symbol_leverage:.0f}}"}})
+                else:
+                    emit({{"event": "log", "msg": f"order_calc_margin returned {{calc_m}}: {{mt5.last_error()}}"}})
+        except Exception as m_exc:
+            emit({{"event": "log", "msg": f"order_calc_margin error: {{m_exc}}"}})
+
         specs = {{
             "symbol": info.name,
             "description": info.description or info.name,
@@ -406,11 +426,15 @@ def main():
             "currency_base": getattr(info, "currency_base", "") or "",
             "currency_margin": getattr(info, "currency_margin", "") or "",
             "leverage": leverage,
+            "symbol_leverage": symbol_leverage,
+            "margin_per_lot": margin_per_lot,
+            "margin_initial": float(getattr(info, "margin_initial", 0.0) or 0.0),
+            "margin_maintenance": float(getattr(info, "margin_maintenance", 0.0) or 0.0),
             "swap_long": float(getattr(info, "swap_long", 0.0) or 0.0),
             "swap_short": float(getattr(info, "swap_short", 0.0) or 0.0),
             "stops_level": int(getattr(info, "trade_stops_level", 0) or 0),
         }}
-        emit({{"event": "log", "msg": f"Specs loaded: digits={{specs['digits']}} contract={{specs['contract_size']}} leverage=1:{{leverage}}"}})
+        emit({{"event": "log", "msg": f"Specs loaded: digits={{specs['digits']}} contract={{specs['contract_size']}} acct_lev=1:{{leverage}} sym_lev=1:{{symbol_leverage:.0f}}"}})
 
         start_dt = datetime(y1, m1, d1, 0, 0, 0, tzinfo=timezone.utc)
         end_dt = datetime(y2, m2, d2, 23, 59, 59, tzinfo=timezone.utc)

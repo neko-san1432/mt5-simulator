@@ -945,14 +945,17 @@ impl SimulatorApp {
                         }
                     });
 
-                    let (equity, floating, currency) = match (&self.dataset, cur_tick) {
-                        (Some(ds), Some(t)) => (
-                            self.account.equity(&ds.specs, t),
-                            self.account.floating_pnl(&ds.specs, t),
-                            ds.specs.currency_profit.as_str(),
-                        ),
-                        _ => (self.account.balance, 0.0, "USD"),
-                    };
+                    let (equity, floating, used_margin, free_margin, currency) =
+                        match (&self.dataset, cur_tick) {
+                            (Some(ds), Some(t)) => (
+                                self.account.equity(&ds.specs, t),
+                                self.account.floating_pnl(&ds.specs, t),
+                                self.account.used_margin(&ds.specs),
+                                self.account.free_margin(&ds.specs, t),
+                                ds.specs.currency_profit.as_str(),
+                            ),
+                            _ => (self.account.balance, 0.0, 0.0, self.account.balance, "USD"),
+                        };
 
                     egui::Grid::new("account_grid")
                         .num_columns(2)
@@ -963,6 +966,12 @@ impl SimulatorApp {
                             ui.end_row();
                             ui.label("Equity:");
                             ui.monospace(format!("{:.2} {}", equity, currency));
+                            ui.end_row();
+                            ui.label("Used Margin:");
+                            ui.monospace(format!("{:.2} {}", used_margin, currency));
+                            ui.end_row();
+                            ui.label("Free Margin:");
+                            ui.monospace(format!("{:.2} {}", free_margin, currency));
                             ui.end_row();
                             ui.label("Floating PnL:");
                             let col = if floating > 0.0 {
@@ -1020,6 +1029,13 @@ impl SimulatorApp {
                                 self.tp_input.clear();
                             }
                         });
+
+                        let est_margin = ds.specs.margin_for(self.lots_input, tick.ask);
+                        let eff_lev = ds.specs.effective_leverage();
+                        ui.monospace(format!(
+                            "Margin ({:.2} lot): {:.2} {} (1:{:.0})",
+                            self.lots_input, est_margin, ds.specs.currency_profit, eff_lev
+                        ));
 
                         if let Ok(sl) = self.sl_input.trim().parse::<f64>() {
                             let risk = ds
@@ -1103,7 +1119,7 @@ impl SimulatorApp {
                                             .small(),
                                         );
                                         ui.end_row();
-                                        ui.label("Leverage:");
+                                        ui.label("Account Leverage:");
                                         let lev_str = if s.leverage > 0 {
                                             format!("1:{}", s.leverage)
                                         } else {
@@ -1111,6 +1127,30 @@ impl SimulatorApp {
                                         };
                                         ui.monospace(lev_str);
                                         ui.end_row();
+                                        ui.label("Symbol Leverage:");
+                                        let sym_lev_str = if s.symbol_leverage > 0.0 {
+                                            format!("1:{:.0}", s.symbol_leverage)
+                                        } else {
+                                            "n/a (re-pull)".to_string()
+                                        };
+                                        ui.monospace(sym_lev_str);
+                                        ui.end_row();
+                                        if s.margin_per_lot > 0.0 {
+                                            ui.label("Margin (1.0 lot):");
+                                            ui.monospace(format!(
+                                                "{:.2} {}",
+                                                s.margin_per_lot, s.currency_profit
+                                            ));
+                                            ui.end_row();
+                                        }
+                                        if s.margin_initial > 0.0 || s.margin_maintenance > 0.0 {
+                                            ui.label("Margin Init / Maint:");
+                                            ui.monospace(format!(
+                                                "{:.2} / {:.2}",
+                                                s.margin_initial, s.margin_maintenance
+                                            ));
+                                            ui.end_row();
+                                        }
                                         ui.label("Contract Size:");
                                         ui.monospace(format!("{:.2}", s.contract_size));
                                         ui.end_row();
