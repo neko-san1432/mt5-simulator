@@ -296,43 +296,30 @@ if __name__ == "__main__":
 }
 
 /// Streams pure tick-by-tick data (no timeframe parameter) and full symbol specs
-/// (including account leverage) for `[start_date, end_date]` from MT5.
-pub fn pull_ticks_from_mt5_range(
+/// (including account leverage and effective symbol leverage) for one or more
+/// missing `[from, to]` date gaps in a single silent MT5 session.
+pub fn pull_ticks_from_mt5_ranges(
     terminal_exe: &Path,
     symbol: &str,
     chart_timeframe: Timeframe,
-    start_date: &str,
-    end_date: &str,
+    ranges: &[(NaiveDate, NaiveDate)],
     tx: &Sender<PullEvent>,
     cancel: Arc<AtomicBool>,
 ) {
-    let dt_from = match NaiveDate::parse_from_str(start_date.trim(), "%Y-%m-%d") {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = tx.send(PullEvent::Error {
-                message: format!("Invalid From date '{}' (use YYYY-MM-DD)", start_date),
-                trace: format!("Chrono parse error: {}\nInput: {}", e, start_date),
-            });
-            return;
-        }
-    };
-    let dt_to = match NaiveDate::parse_from_str(end_date.trim(), "%Y-%m-%d") {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = tx.send(PullEvent::Error {
-                message: format!("Invalid To date '{}' (use YYYY-MM-DD)", end_date),
-                trace: format!("Chrono parse error: {}\nInput: {}", e, end_date),
-            });
-            return;
-        }
-    };
-    if dt_to < dt_from {
-        let _ = tx.send(PullEvent::Error {
-            message: "'To' date must be on or after 'From' date.".to_string(),
-            trace: format!("from={} > to={}", dt_from, dt_to),
-        });
+    if ranges.is_empty() {
         return;
     }
+
+    let wire_ranges: Vec<[String; 2]> = ranges
+        .iter()
+        .map(|(a, b)| [a.format("%Y-%m-%d").to_string(), b.format("%Y-%m-%d").to_string()])
+        .collect();
+    let ranges_json = serde_json::to_string(&wire_ranges).unwrap_or_else(|_| "[]".to_string());
+    let summary = wire_ranges
+        .iter()
+        .map(|r| format!("{}..{}", r[0], r[1]))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     let _ = tx.send(PullEvent::Stage {
         stage: PullStage::Connecting,
@@ -340,11 +327,10 @@ pub fn pull_ticks_from_mt5_range(
         status: "1/3 Connecting to MT5...".to_string(),
     });
     let _ = tx.send(PullEvent::Log(format!(
-        "[ticks] terminal={} symbol={} from={} to={}",
+        "[ticks] terminal={} symbol={} missing_ranges=[{}]",
         terminal_exe.display(),
         symbol,
-        dt_from,
-        dt_to
+        summary
     )));
 
     let script = format!(
@@ -360,8 +346,7 @@ def emit(obj):
 def main():
     term_path = sys.argv[1]
     symbol = sys.argv[2]
-    y1, m1, d1 = map(int, sys.argv[3].split('-'))
-    y2, m2, d2 = map(int, sys.argv[4].split('-'))
+    ranges = json.loads(sys.argv[3])
 
     emit({{"event": "stage", "stage": "connecting", "pct": 0.0, "msg": "1/3 Connecting to MT5..."}})
     import MetaTrader5 as mt5
@@ -436,48 +421,58 @@ def main():
         }}
         emit({{"event": "log", "msg": f"Specs loaded: digits={{specs['digits']}} contract={{specs['contract_size']}} acct_lev=1:{{leverage}} sym_lev=1:{{symbol_leverage:.0f}}"}})
 
-        start_dt = datetime(y1, m1, d1, 0, 0, 0, tzinfo=timezone.utc)
-        end_dt = datetime(y2, m2, d2, 23, 59, 59, tzinfo=timezone.utc)
-        total_secs = max(1.0, (end_dt - start_dt).total_seconds())
-        window = timedelta(hours=12)
+        parsed_ranges = []
+        total_secs = 0.0
+        for a_str, b_str in ranges:
+            y1, m1, d1 = map(int, a_str.split('-'))
+            y2, m2, d2 = map(int, b_str.split('-'))
+            s_dt = datetime(y1, m1, d1, 0, 0, 0, tzinfo=timezone.utc)
+            e_dt = datetime(y2, m2, d2, 23, 59, 59, tzinfo=timezone.utc)
+            parsed_ranges.append((s_dt, e_dt))
+            total_secs += max(1.0, (e_dt - s_dt).total_seconds())
+        total_secs = max(1.0, total_secs)
 
+        window = timedelta(hours=12)
         collected = []
-        cursor = start_dt
+        done_secs = 0.0
         last_msc = 0
 
-        while cursor < end_dt:
-            chunk_end = min(cursor + window, end_dt)
-            pct = min(0.99, (cursor - start_dt).total_seconds() / total_secs)
-            emit({{
-                "event": "stage",
-                "stage": "downloading",
-                "pct": round(pct, 3),
-                "msg": f"3/3 Downloading {{cursor.strftime('%Y-%m-%d %H:%M')}} ({{len(collected)}} ticks)"
-            }})
+        for start_dt, end_dt in parsed_ranges:
+            cursor = start_dt
+            while cursor < end_dt:
+                chunk_end = min(cursor + window, end_dt)
+                pct = min(0.99, done_secs / total_secs)
+                emit({{
+                    "event": "stage",
+                    "stage": "downloading",
+                    "pct": round(pct, 3),
+                    "msg": f"3/3 Downloading {{cursor.strftime('%Y-%m-%d %H:%M')}} ({{len(collected)}} ticks)"
+                }})
 
-            raw = mt5.copy_ticks_range(symbol, cursor, chunk_end, mt5.COPY_TICKS_ALL)
-            if raw is not None and len(raw) > 0:
-                has_real_vol = "volume_real" in raw.dtype.names
-                for r in raw:
-                    msc = int(r["time_msc"])
-                    if msc < last_msc:
-                        continue
-                    last_msc = msc
-                    bid = float(r["bid"])
-                    ask = float(r["ask"])
-                    if bid <= 0 and ask <= 0:
-                        continue
-                    if bid <= 0:
-                        bid = ask
-                    if ask <= 0:
-                        ask = bid
-                    vol = float(r["volume_real"]) if has_real_vol and r["volume_real"] > 0 else float(r["volume"])
-                    collected.append({{"time_msc": msc, "bid": bid, "ask": ask, "volume": vol}})
+                raw = mt5.copy_ticks_range(symbol, cursor, chunk_end, mt5.COPY_TICKS_ALL)
+                if raw is not None and len(raw) > 0:
+                    has_real_vol = "volume_real" in raw.dtype.names
+                    for r in raw:
+                        msc = int(r["time_msc"])
+                        if msc < last_msc:
+                            continue
+                        last_msc = msc
+                        bid = float(r["bid"])
+                        ask = float(r["ask"])
+                        if bid <= 0 and ask <= 0:
+                            continue
+                        if bid <= 0:
+                            bid = ask
+                        if ask <= 0:
+                            ask = bid
+                        vol = float(r["volume_real"]) if has_real_vol and r["volume_real"] > 0 else float(r["volume"])
+                        collected.append({{"time_msc": msc, "bid": bid, "ask": ask, "volume": vol}})
 
-            cursor = chunk_end
+                done_secs += (chunk_end - cursor).total_seconds()
+                cursor = chunk_end
 
         if len(collected) == 0:
-            emit({{"event": "error", "msg": f"No ticks returned for {{symbol}} from {{sys.argv[3]}} to {{sys.argv[4]}}", "trace": f"copy_ticks_range({{symbol}}, {{start_dt}}, {{end_dt}}) returned 0 ticks; last_error={{mt5.last_error()}}"}})
+            emit({{"event": "error", "msg": f"No ticks returned for {{symbol}} in requested range(s)", "trace": f"copy_ticks_range({{symbol}}, {{ranges}}) returned 0 ticks; last_error={{mt5.last_error()}}"}})
             return
 
         emit({{"event": "stage", "stage": "downloading", "pct": 1.0, "msg": f"3/3 Done ({{len(collected)}} ticks)"}})
@@ -497,8 +492,7 @@ if __name__ == "__main__":
     let args = [
         terminal_exe.to_string_lossy().into_owned(),
         symbol.trim().to_string(),
-        dt_from.format("%Y-%m-%d").to_string(),
-        dt_to.format("%Y-%m-%d").to_string(),
+        ranges_json,
     ];
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     run_streaming_bridge(&script, &arg_refs, chart_timeframe, terminal_exe, tx, cancel);

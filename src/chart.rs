@@ -1,4 +1,6 @@
-use crate::model::{Bar, OrderSide, Position, RrPlan, SymbolSpecs};
+use crate::model::{
+    classify_tick_dir, Bar, ClosedTrade, OrderSide, Position, RrPlan, SymbolSpecs, Tick, Timeframe,
+};
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +106,9 @@ pub struct ChartState {
     pub y_pan_offset: f64,
     pub auto_follow: bool,
     pub auto_scale_y: bool,
+    pub show_delta_cvd: bool,
+    pub show_volume_profile: bool,
+    pub show_trade_history: bool,
     pub tool: ChartTool,
     pub last_shape: ShapeKind,
     pub text_draft: String,
@@ -133,6 +138,9 @@ impl Default for ChartState {
             y_pan_offset: 0.0,
             auto_follow: true,
             auto_scale_y: true,
+            show_delta_cvd: true,
+            show_volume_profile: true,
+            show_trade_history: true,
             tool: ChartTool::Cursor,
             last_shape: ShapeKind::Rectangle,
             text_draft: "Note".to_string(),
@@ -205,8 +213,11 @@ pub fn show_chart(
     ui: &mut Ui,
     state: &mut ChartState,
     bars: &[Bar],
+    ticks: &[Tick],
+    timeframe: Timeframe,
     specs: &SymbolSpecs,
     positions: &[Position],
+    closed_trades: &[ClosedTrade],
     lots: f64,
     balance: f64,
     live_bid: f64,
@@ -240,16 +251,33 @@ pub fn show_chart(
 
     let price_axis_w = 82.0;
     let time_axis_h = 28.0;
+    let content_h = (rect.height() - time_axis_h - 10.0).max(80.0);
+    let delta_h = if state.show_delta_cvd && content_h >= 210.0 {
+        (content_h * 0.24).clamp(72.0, 128.0)
+    } else {
+        0.0
+    };
+    let panel_gap = if delta_h > 0.0 { 4.0 } else { 0.0 };
+    let price_bottom = rect.max.y - time_axis_h - delta_h - panel_gap;
+
     let plot_rect = Rect::from_min_max(
         rect.min + Vec2::new(6.0, 10.0),
-        Pos2::new(rect.max.x - price_axis_w, rect.max.y - time_axis_h),
+        Pos2::new(rect.max.x - price_axis_w, price_bottom),
     );
+    let delta_rect = if delta_h > 0.0 {
+        Some(Rect::from_min_max(
+            Pos2::new(plot_rect.min.x, plot_rect.max.y + panel_gap),
+            Pos2::new(plot_rect.max.x, rect.max.y - time_axis_h),
+        ))
+    } else {
+        None
+    };
     let price_axis_rect = Rect::from_min_max(
         Pos2::new(plot_rect.max.x, rect.min.y),
         Pos2::new(rect.max.x, plot_rect.max.y),
     );
     let time_axis_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x, plot_rect.max.y),
+        Pos2::new(rect.min.x, rect.max.y - time_axis_h),
         Pos2::new(plot_rect.max.x, rect.max.y),
     );
 
@@ -310,7 +338,9 @@ pub fn show_chart(
         .max(1);
     let total_slots = visible + right_pad_bars;
     let start_idx = effective_end.saturating_sub(visible);
-    let slice = &bars[start_idx..effective_end.min(bars.len())];
+    // Include bars extending into the right-side space so panning left never hides candles in blank space.
+    let render_end = (effective_end + right_pad_bars).min(bars.len());
+    let slice = &bars[start_idx..render_end];
     if slice.is_empty() {
         return output;
     }
@@ -441,8 +471,14 @@ pub fn show_chart(
             [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
             Stroke::new(1.0, GRID_COLOR),
         );
+        if let Some(dr) = delta_rect {
+            painter.line_segment(
+                [Pos2::new(x, dr.min.y), Pos2::new(x, dr.max.y)],
+                Stroke::new(1.0, GRID_COLOR),
+            );
+        }
         painter.text(
-            Pos2::new(x, plot_rect.max.y + 14.0),
+            Pos2::new(x, time_axis_rect.center().y),
             Align2::CENTER_CENTER,
             bar.format_short_time(),
             FontId::monospace(10.0),
@@ -459,14 +495,29 @@ pub fn show_chart(
     );
     painter.line_segment(
         [
-            Pos2::new(rect.min.x, plot_rect.max.y),
-            Pos2::new(rect.max.x, plot_rect.max.y),
+            Pos2::new(rect.min.x, time_axis_rect.min.y),
+            Pos2::new(rect.max.x, time_axis_rect.min.y),
         ],
         Stroke::new(1.0, Color32::from_rgb(50, 58, 72)),
     );
 
     // Clip candlesticks & drawings to plot_rect
     let plot_painter = painter.with_clip_rect(plot_rect);
+
+    // Visible-range Volume Profile (POC / VAH / VAL) drawn behind candles
+    if state.show_volume_profile {
+        draw_volume_profile(
+            &plot_painter,
+            &painter,
+            plot_rect,
+            slice,
+            ticks,
+            timeframe,
+            specs,
+            price_axis_w,
+            &price_to_y,
+        );
+    }
 
     for (local_i, bar) in slice.iter().enumerate() {
         let x = slot_to_x(local_i);
@@ -1200,6 +1251,62 @@ pub fn show_chart(
         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
     }
 
+    // Closed trade history markers directly on the chart (toggleable via 'Trades')
+    if state.show_trade_history && !closed_trades.is_empty() {
+        let first_t = slice[0].time;
+        let last_t = slice[slice.len() - 1].time + timeframe.seconds();
+        for tr in closed_trades {
+            // Skip trades completely outside the visible time span
+            if tr.close_time < first_t || tr.open_time > last_t {
+                continue;
+            }
+            let p_open = Pos2::new(time_to_x(tr.open_time), price_to_y(tr.entry_price));
+            let p_close = Pos2::new(time_to_x(tr.close_time), price_to_y(tr.exit_price));
+            let pnl_col = if tr.pnl >= 0.0 { TP_COLOR } else { SL_COLOR };
+            let entry_col = match tr.side {
+                OrderSide::Buy => ENTRY_BUY_COLOR,
+                OrderSide::Sell => ENTRY_SELL_COLOR,
+            };
+
+            // Dashed connector between entry and exit
+            draw_dashed_segment(&plot_painter, p_open, p_close, Color32::from_rgba_unmultiplied(pnl_col.r(), pnl_col.g(), pnl_col.b(), 170), 1.3);
+
+            // Entry triangle (up for BUY, down for SELL)
+            let tri = match tr.side {
+                OrderSide::Buy => vec![
+                    Pos2::new(p_open.x, p_open.y - 6.0),
+                    Pos2::new(p_open.x - 5.0, p_open.y + 4.0),
+                    Pos2::new(p_open.x + 5.0, p_open.y + 4.0),
+                ],
+                OrderSide::Sell => vec![
+                    Pos2::new(p_open.x, p_open.y + 6.0),
+                    Pos2::new(p_open.x - 5.0, p_open.y - 4.0),
+                    Pos2::new(p_open.x + 5.0, p_open.y - 4.0),
+                ],
+            };
+            plot_painter.add(Shape::convex_polygon(
+                tri,
+                entry_col,
+                Stroke::new(1.0, Color32::WHITE),
+            ));
+
+            // Exit dot & compact PnL tag
+            plot_painter.circle(
+                p_close,
+                4.2,
+                pnl_col,
+                Stroke::new(1.0, Color32::from_rgb(16, 19, 25)),
+            );
+            let label = format!("#{} {:+.2} {}", tr.id, tr.pnl, tr.reason.label());
+            let tag_y = if tr.pnl >= 0.0 {
+                p_close.y - 19.0
+            } else {
+                p_close.y + 6.0
+            };
+            draw_tag_pill(&plot_painter, Pos2::new(p_close.x + 6.0, tag_y), &label, pnl_col);
+        }
+    }
+
     // Measure overlay
     if let (Some((i1, p1)), Some((i2, p2))) = (state.measure_start, state.measure_end) {
         let local1 = i1 as isize - start_idx as isize;
@@ -1239,10 +1346,12 @@ pub fn show_chart(
 
     // Crosshair & legend
     let mut legend_bar = cur_bar;
+    let mut hover_x_line: Option<f32> = None;
     if let Some(hover) = response.hover_pos() {
         if plot_rect.contains(hover) {
             let abs_i = x_to_abs_idx(hover.x);
             legend_bar = &bars[abs_i];
+            hover_x_line = Some(hover.x);
             let hover_price = y_to_price(hover.y);
             let show_cross = state.tool == ChartTool::Crosshair
                 || state.tool == ChartTool::Cursor
@@ -1268,6 +1377,20 @@ pub fn show_chart(
                 );
             }
         }
+    }
+
+    // Order Flow sub-panel: Tick Delta histogram + CVD line
+    if let Some(dr) = delta_rect {
+        draw_delta_cvd_panel(
+            &painter,
+            dr,
+            price_axis_w,
+            slice,
+            legend_bar,
+            bar_slot_w,
+            body_w,
+            hover_x_line,
+        );
     }
 
     painter.text(
@@ -1356,6 +1479,32 @@ fn draw_dashed_hline(
             Stroke::new(width, color),
         );
         x += dash + gap;
+    }
+}
+
+fn draw_dashed_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    color: Color32,
+    width: f32,
+) {
+    let diff = b - a;
+    let len = diff.length();
+    if len <= 1.0 {
+        return;
+    }
+    let dir = diff / len;
+    let dash = 5.0;
+    let gap = 4.0;
+    let mut dist = 0.0;
+    while dist < len {
+        let seg_end = (dist + dash).min(len);
+        painter.line_segment(
+            [a + dir * dist, a + dir * seg_end],
+            Stroke::new(width, color),
+        );
+        dist += dash + gap;
     }
 }
 
@@ -1486,4 +1635,338 @@ pub fn tool_icon_button(ui: &mut Ui, tool: ChartTool, selected: bool, tooltip: &
     }
 
     resp.clicked()
+}
+
+/// Renders the Visible-Range Volume Profile (buy/sell tick counts) along the right side of the plot,
+/// highlighting **POC** (Point of Control) and the 70% Value Area (**VAH** / **VAL**).
+#[allow(clippy::too_many_arguments)]
+fn draw_volume_profile(
+    plot_painter: &egui::Painter,
+    axis_painter: &egui::Painter,
+    plot_rect: Rect,
+    slice: &[Bar],
+    ticks: &[Tick],
+    timeframe: Timeframe,
+    specs: &SymbolSpecs,
+    price_axis_w: f32,
+    price_to_y: &impl Fn(f64) -> f32,
+) {
+    if slice.is_empty() || ticks.is_empty() {
+        return;
+    }
+
+    let t_start_ms = slice[0].time * 1000;
+    let t_end_ms = (slice[slice.len() - 1].time + timeframe.seconds()) * 1000;
+
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for b in slice {
+        lo = lo.min(b.low);
+        hi = hi.max(b.high);
+    }
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return;
+    }
+
+    const BINS: usize = 48;
+    let range = hi - lo;
+    let step = range / BINS as f64;
+    let mut buy_bins = [0_u64; BINS];
+    let mut sell_bins = [0_u64; BINS];
+
+    // Binary search visible tick range so even 400k+ tick datasets stay instant
+    let start_i = ticks.partition_point(|t| t.time_msc < t_start_ms);
+    let end_i = ticks.partition_point(|t| t.time_msc < t_end_ms);
+    if start_i >= end_i {
+        return;
+    }
+
+    let mut prev_price = if start_i > 0 {
+        Some(ticks[start_i - 1].bid)
+    } else {
+        None
+    };
+    let mut last_dir = 1_i64;
+    let mut total_ticks = 0_u64;
+
+    for &t in &ticks[start_i..end_i] {
+        let p = t.bid;
+        let dir = classify_tick_dir(p, prev_price, last_dir);
+        prev_price = Some(p);
+        last_dir = dir;
+
+        let idx = (((p - lo) / step).floor() as isize).clamp(0, (BINS - 1) as isize) as usize;
+        if dir > 0 {
+            buy_bins[idx] += 1;
+        } else {
+            sell_bins[idx] += 1;
+        }
+        total_ticks += 1;
+    }
+
+    if total_ticks == 0 {
+        return;
+    }
+
+    let mut poc_idx = 0_usize;
+    let mut max_bin = 0_u64;
+    for i in 0..BINS {
+        let sum = buy_bins[i] + sell_bins[i];
+        if sum > max_bin {
+            max_bin = sum;
+            poc_idx = i;
+        }
+    }
+    if max_bin == 0 {
+        return;
+    }
+
+    // Expand 70% Value Area outward from POC
+    let target = (total_ticks as f64 * 0.70).round() as u64;
+    let mut va_lo = poc_idx;
+    let mut va_hi = poc_idx;
+    let mut acc = buy_bins[poc_idx] + sell_bins[poc_idx];
+    while acc < target && (va_lo > 0 || va_hi + 1 < BINS) {
+        let next_lo = if va_lo > 0 {
+            buy_bins[va_lo - 1] + sell_bins[va_lo - 1]
+        } else {
+            0
+        };
+        let next_hi = if va_hi + 1 < BINS {
+            buy_bins[va_hi + 1] + sell_bins[va_hi + 1]
+        } else {
+            0
+        };
+        if next_hi >= next_lo && va_hi + 1 < BINS {
+            va_hi += 1;
+            acc += next_hi;
+        } else if va_lo > 0 {
+            va_lo -= 1;
+            acc += next_lo;
+        } else {
+            break;
+        }
+    }
+
+    let max_bar_w = (plot_rect.width() * 0.22).clamp(40.0, 180.0);
+    let poc_color = Color32::from_rgb(241, 196, 15);
+    let va_color = Color32::from_rgb(100, 149, 237);
+
+    for i in 0..BINS {
+        let total = buy_bins[i] + sell_bins[i];
+        if total == 0 {
+            continue;
+        }
+        let p_bot = lo + i as f64 * step;
+        let p_top = p_bot + step;
+        let y_top = price_to_y(p_top);
+        let y_bot = price_to_y(p_bot);
+        let h = (y_bot - y_top - 1.0).max(1.0);
+        let total_w = (total as f32 / max_bin as f32) * max_bar_w;
+        let buy_w = total_w * (buy_bins[i] as f32 / total as f32);
+        let sell_w = total_w - buy_w;
+
+        let in_va = i >= va_lo && i <= va_hi;
+        let alpha = if in_va { 68 } else { 32 };
+        let sell_rect = Rect::from_min_size(
+            Pos2::new(plot_rect.max.x - sell_w, y_top),
+            Vec2::new(sell_w, h),
+        );
+        let buy_rect = Rect::from_min_size(
+            Pos2::new(plot_rect.max.x - sell_w - buy_w, y_top),
+            Vec2::new(buy_w, h),
+        );
+        plot_painter.rect_filled(
+            sell_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(239, 83, 80, alpha),
+        );
+        plot_painter.rect_filled(
+            buy_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(38, 166, 154, alpha),
+        );
+    }
+
+    // POC line & badge
+    let poc_price = lo + (poc_idx as f64 + 0.5) * step;
+    let poc_y = price_to_y(poc_price);
+    plot_painter.line_segment(
+        [Pos2::new(plot_rect.min.x, poc_y), Pos2::new(plot_rect.max.x, poc_y)],
+        Stroke::new(1.3, Color32::from_rgba_unmultiplied(241, 196, 15, 190)),
+    );
+    draw_price_badge(
+        axis_painter,
+        plot_rect.max.x + 2.0,
+        poc_y,
+        price_axis_w - 4.0,
+        &format!("POC {}", specs.format_price(poc_price)),
+        poc_color,
+        Color32::BLACK,
+    );
+
+    // VAH / VAL dashed lines
+    let vah_price = lo + (va_hi as f64 + 1.0) * step;
+    let val_price = lo + va_lo as f64 * step;
+    let vah_y = price_to_y(vah_price);
+    let val_y = price_to_y(val_price);
+    draw_dashed_hline(
+        plot_painter,
+        plot_rect.min.x,
+        plot_rect.max.x,
+        vah_y,
+        Color32::from_rgba_unmultiplied(va_color.r(), va_color.g(), va_color.b(), 145),
+        1.0,
+    );
+    draw_dashed_hline(
+        plot_painter,
+        plot_rect.min.x,
+        plot_rect.max.x,
+        val_y,
+        Color32::from_rgba_unmultiplied(va_color.r(), va_color.g(), va_color.b(), 145),
+        1.0,
+    );
+    plot_painter.text(
+        Pos2::new(plot_rect.max.x - 6.0, vah_y - 2.0),
+        Align2::RIGHT_BOTTOM,
+        format!("VAH {}", specs.format_price(vah_price)),
+        FontId::monospace(9.5),
+        va_color,
+    );
+    plot_painter.text(
+        Pos2::new(plot_rect.max.x - 6.0, val_y + 2.0),
+        Align2::RIGHT_TOP,
+        format!("VAL {}", specs.format_price(val_price)),
+        FontId::monospace(9.5),
+        va_color,
+    );
+}
+
+/// Renders the Tick Delta histogram (per-bar `buy_ticks - sell_ticks`) and Cumulative Volume Delta (CVD) line.
+#[allow(clippy::too_many_arguments)]
+fn draw_delta_cvd_panel(
+    painter: &egui::Painter,
+    rect: Rect,
+    price_axis_w: f32,
+    slice: &[Bar],
+    legend_bar: &Bar,
+    bar_slot_w: f32,
+    body_w: f32,
+    hover_x: Option<f32>,
+) {
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(13, 16, 22));
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::from_rgb(42, 49, 62)));
+    let axis_rect = Rect::from_min_max(
+        Pos2::new(rect.max.x, rect.min.y),
+        Pos2::new(rect.max.x + price_axis_w, rect.max.y),
+    );
+    painter.rect_filled(axis_rect, 0.0, Color32::from_rgb(19, 23, 30));
+
+    if slice.is_empty() {
+        return;
+    }
+
+    let sub = painter.with_clip_rect(rect);
+
+    // 1. Zero line & per-bar Tick Delta histogram
+    let max_abs_delta = slice
+        .iter()
+        .map(|b| b.delta.abs())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let zero_y = rect.center().y + 4.0;
+    let half_h = (rect.height() * 0.42).max(10.0);
+
+    sub.line_segment(
+        [Pos2::new(rect.min.x, zero_y), Pos2::new(rect.max.x, zero_y)],
+        Stroke::new(1.0, Color32::from_rgb(52, 60, 74)),
+    );
+
+    let bar_w = (body_w * 0.85).clamp(2.0, 14.0);
+    for (local_i, b) in slice.iter().enumerate() {
+        let x = rect.min.x + (local_i as f32 + 0.5) * bar_slot_w;
+        let ratio = (b.delta.abs() as f32 / max_abs_delta).min(1.0);
+        let h = (ratio * half_h).max(1.0);
+        let (y_top, col) = if b.delta >= 0 {
+            (zero_y - h, Color32::from_rgba_unmultiplied(38, 166, 154, 155))
+        } else {
+            (zero_y, Color32::from_rgba_unmultiplied(239, 83, 80, 155))
+        };
+        sub.rect_filled(
+            Rect::from_min_size(Pos2::new(x - bar_w * 0.5, y_top), Vec2::new(bar_w, h)),
+            0.5,
+            col,
+        );
+    }
+
+    // 2. Cumulative Volume Delta (CVD) polyline scaled to visible slice
+    let mut cvd_min = i64::MAX;
+    let mut cvd_max = i64::MIN;
+    for b in slice {
+        cvd_min = cvd_min.min(b.cvd);
+        cvd_max = cvd_max.max(b.cvd);
+    }
+    let cvd_span = (cvd_max - cvd_min).max(1) as f32;
+    let pad_y = 14.0;
+    let usable_h = (rect.height() - pad_y * 2.0).max(10.0);
+    let cvd_to_y = |v: i64| -> f32 {
+        let t = (v - cvd_min) as f32 / cvd_span;
+        rect.max.y - pad_y - t * usable_h
+    };
+
+    let cvd_points: Vec<Pos2> = slice
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            Pos2::new(
+                rect.min.x + (i as f32 + 0.5) * bar_slot_w,
+                cvd_to_y(b.cvd),
+            )
+        })
+        .collect();
+    let cvd_color = Color32::from_rgb(250, 204, 21);
+    if cvd_points.len() >= 2 {
+        sub.add(Shape::line(cvd_points, Stroke::new(1.5, cvd_color)));
+    }
+
+    if let Some(hx) = hover_x {
+        sub.line_segment(
+            [Pos2::new(hx, rect.min.y), Pos2::new(hx, rect.max.y)],
+            Stroke::new(1.0, CROSSHAIR_COLOR),
+        );
+    }
+
+    // Right-axis labels (CVD min/max)
+    painter.text(
+        Pos2::new(rect.max.x + 6.0, rect.min.y + 10.0),
+        Align2::LEFT_CENTER,
+        format!("{:+}", cvd_max),
+        FontId::monospace(10.0),
+        cvd_color,
+    );
+    painter.text(
+        Pos2::new(rect.max.x + 6.0, rect.max.y - 10.0),
+        Align2::LEFT_CENTER,
+        format!("{:+}", cvd_min),
+        FontId::monospace(10.0),
+        cvd_color,
+    );
+
+    // Sub-panel legend
+    let delta_col = if legend_bar.delta >= 0 {
+        BULL_COLOR
+    } else {
+        BEAR_COLOR
+    };
+    painter.text(
+        rect.min + Vec2::new(8.0, 2.0),
+        Align2::LEFT_TOP,
+        format!(
+            "Tick Delta: {:+}  (B:{} / S:{})   CVD: {:+}",
+            legend_bar.delta, legend_bar.buy_ticks, legend_bar.sell_ticks, legend_bar.cvd
+        ),
+        FontId::monospace(10.5),
+        delta_col,
+    );
 }

@@ -188,6 +188,16 @@ pub struct Bar {
     pub close: f64,
     pub tick_volume: u64,
     pub spread: i32,
+    #[serde(default)]
+    pub buy_ticks: u64,
+    #[serde(default)]
+    pub sell_ticks: u64,
+    /// Per-bar tick delta (`buy_ticks - sell_ticks`)
+    #[serde(default)]
+    pub delta: i64,
+    /// Cumulative tick delta through the close of this bar
+    #[serde(default)]
+    pub cvd: i64,
 }
 
 impl Bar {
@@ -204,36 +214,83 @@ impl Bar {
     }
 }
 
+/// Classifies a tick using the standard tick rule on bid price.
+/// Returns `+1` (buy aggressor proxy) or `-1` (sell aggressor proxy).
+pub fn classify_tick_dir(price: f64, prev_price: Option<f64>, last_dir: i64) -> i64 {
+    match prev_price {
+        Some(prev) if price > prev => 1,
+        Some(prev) if price < prev => -1,
+        _ => {
+            if last_dir == 0 {
+                1
+            } else {
+                last_dir
+            }
+        }
+    }
+}
+
+/// Appends a single tick into `bars` using the tick rule to track delta & CVD.
+pub fn push_tick_to_bars(
+    bars: &mut Vec<Bar>,
+    tick: Tick,
+    tf_sec: i64,
+    point: f64,
+    prev_price: &mut Option<f64>,
+    last_dir: &mut i64,
+    cvd: &mut i64,
+) {
+    let price = tick.bid;
+    let dir = classify_tick_dir(price, *prev_price, *last_dir);
+    *prev_price = Some(price);
+    *last_dir = dir;
+    *cvd += dir;
+
+    let buy_inc = if dir > 0 { 1 } else { 0 };
+    let sell_inc = if dir < 0 { 1 } else { 0 };
+    let bucket = tick.time_sec().div_euclid(tf_sec) * tf_sec;
+    let spr = tick.spread_points(point);
+
+    if let Some(last) = bars.last_mut().filter(|b| b.time == bucket) {
+        if price > last.high {
+            last.high = price;
+        }
+        if price < last.low {
+            last.low = price;
+        }
+        last.close = price;
+        last.tick_volume += 1;
+        last.spread = spr;
+        last.buy_ticks += buy_inc;
+        last.sell_ticks += sell_inc;
+        last.delta += dir;
+        last.cvd = *cvd;
+    } else {
+        bars.push(Bar {
+            time: bucket,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            tick_volume: 1,
+            spread: spr,
+            buy_ticks: buy_inc,
+            sell_ticks: sell_inc,
+            delta: dir,
+            cvd: *cvd,
+        });
+    }
+}
+
 /// Aggregates a slice of ticks (up to the current replay tick) into OHLC bars on `timeframe`.
 pub fn build_bars_from_ticks(ticks: &[Tick], timeframe: Timeframe, point: f64) -> Vec<Bar> {
     let tf_sec = timeframe.seconds();
     let mut bars: Vec<Bar> = Vec::new();
+    let mut prev_price = None;
+    let mut last_dir = 1_i64;
+    let mut cvd = 0_i64;
     for &t in ticks {
-        let price = t.bid;
-        let sec = t.time_sec();
-        let bucket = sec.div_euclid(tf_sec) * tf_sec;
-        let spr = t.spread_points(point);
-        if let Some(last) = bars.last_mut().filter(|b| b.time == bucket) {
-            if price > last.high {
-                last.high = price;
-            }
-            if price < last.low {
-                last.low = price;
-            }
-            last.close = price;
-            last.tick_volume += 1;
-            last.spread = spr;
-        } else {
-            bars.push(Bar {
-                time: bucket,
-                open: price,
-                high: price,
-                low: price,
-                close: price,
-                tick_volume: 1,
-                spread: spr,
-            });
-        }
+        push_tick_to_bars(&mut bars, t, tf_sec, point, &mut prev_price, &mut last_dir, &mut cvd);
     }
     bars
 }

@@ -1,4 +1,5 @@
-use crate::model::{AccountState, Dataset, Timeframe};
+use crate::model::{AccountState, Dataset, Tick, Timeframe};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,132 @@ fn sanitize_filename_part(s: &str) -> String {
         .collect::<String>()
         .trim_matches('_')
         .to_string()
+}
+
+/// Merges overlapping or adjacent date intervals and returns only the missing gaps inside `[req_from, req_to]`.
+pub fn compute_missing_ranges(
+    req_from: NaiveDate,
+    req_to: NaiveDate,
+    existing: &[(NaiveDate, NaiveDate)],
+) -> Vec<(NaiveDate, NaiveDate)> {
+    if req_to < req_from {
+        return Vec::new();
+    }
+    let mut intervals: Vec<(NaiveDate, NaiveDate)> = existing
+        .iter()
+        .filter(|(a, b)| *b >= req_from && *a <= req_to && *b >= *a)
+        .map(|(a, b)| ((*a).max(req_from), (*b).min(req_to)))
+        .collect();
+    intervals.sort_by_key(|(a, _)| *a);
+
+    let mut merged: Vec<(NaiveDate, NaiveDate)> = Vec::new();
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if let Some(next_day) = last.1.succ_opt() {
+                if s <= next_day {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut missing = Vec::new();
+    let mut cursor = req_from;
+    for (s, e) in merged {
+        if cursor < s {
+            if let Some(before_s) = s.pred_opt() {
+                missing.push((cursor, before_s));
+            }
+        }
+        if let Some(after_e) = e.succ_opt() {
+            cursor = after_e;
+        } else {
+            return missing;
+        }
+    }
+    if cursor <= req_to {
+        missing.push((cursor, req_to));
+    }
+    missing
+}
+
+/// Concatenates two tick slices, sorts chronologically by `time_msc`, and removes exact duplicates.
+pub fn merge_ticks(existing: &[Tick], incoming: &[Tick]) -> Vec<Tick> {
+    let mut all = Vec::with_capacity(existing.len() + incoming.len());
+    all.extend_from_slice(existing);
+    all.extend_from_slice(incoming);
+    all.sort_by_key(|t| t.time_msc);
+    all.dedup_by(|a, b| {
+        a.time_msc == b.time_msc
+            && a.bid.to_bits() == b.bid.to_bits()
+            && a.ask.to_bits() == b.ask.to_bits()
+    });
+    all
+}
+
+/// Merges `incoming` with any existing saved datasets for the same `(symbol, broker)`,
+/// writes one unified file, removes superseded old files, and returns `(entry, merged_dataset)`.
+pub fn save_merged_dataset_to_library(
+    mut incoming: Dataset,
+    catalog: &mut Vec<SavedDatasetEntry>,
+) -> Result<(SavedDatasetEntry, Dataset, usize), String> {
+    incoming.ensure_ticks();
+    let target_sym = incoming.specs.symbol.trim().to_uppercase();
+    let target_broker = if incoming.broker.trim().is_empty() {
+        incoming.source.trim().to_string()
+    } else {
+        incoming.broker.trim().to_string()
+    };
+
+    let matching_files: Vec<String> = catalog
+        .iter()
+        .filter(|e| {
+            e.symbol.trim().eq_ignore_ascii_case(&target_sym)
+                && e.broker.trim().eq_ignore_ascii_case(&target_broker)
+        })
+        .map(|e| e.file_name.clone())
+        .collect();
+
+    let mut existing_ticks = Vec::new();
+    let mut merged_count = 0_usize;
+    for fname in &matching_files {
+        if let Ok(old_ds) = load_dataset_from_library(fname) {
+            existing_ticks.extend_from_slice(&old_ds.ticks);
+            merged_count += 1;
+        }
+    }
+
+    if !existing_ticks.is_empty() {
+        incoming.ticks = merge_ticks(&existing_ticks, &incoming.ticks);
+        incoming.bars = crate::model::build_bars_from_ticks(
+            &incoming.ticks,
+            incoming.timeframe,
+            incoming.specs.point,
+        );
+    }
+
+    let entry = save_dataset_to_library(&incoming)?;
+    let new_file_name = entry.file_name.clone();
+
+    // Remove superseded old files so we don't keep overlapping duplicates
+    for fname in matching_files {
+        if fname != new_file_name {
+            let _ = delete_dataset_from_library(&fname);
+        }
+    }
+    catalog.retain(|e| {
+        !(e.symbol.trim().eq_ignore_ascii_case(&target_sym)
+            && e.broker.trim().eq_ignore_ascii_case(&target_broker))
+            || e.file_name == new_file_name
+    });
+    catalog.retain(|e| e.file_name != new_file_name);
+    catalog.insert(0, entry.clone());
+
+    Ok((entry, incoming, merged_count))
 }
 
 /// Saves a pulled tick dataset into `%APPDATA%\mt5-simulator\data\` and returns its catalog entry.

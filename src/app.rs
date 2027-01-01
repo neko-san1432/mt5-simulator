@@ -1,16 +1,18 @@
 use crate::chart::{show_chart, tool_icon_button, ChartState, ChartTool, ShapeKind};
 use crate::model::{
-    build_bars_from_ticks, AccountState, Bar, CloseReason, Dataset, OrderSide, Tick, Timeframe,
+    build_bars_from_ticks, push_tick_to_bars, AccountState, Bar, CloseReason, Dataset, OrderSide,
+    Tick, Timeframe,
 };
 use crate::mt5::{
     fetch_broker_symbols, generate_sample_ticks_dataset, load_dataset_json,
-    pull_ticks_from_mt5_range, save_dataset_json, scan_mt5_terminals, Mt5Terminal, PullEvent,
+    pull_ticks_from_mt5_ranges, save_dataset_json, scan_mt5_terminals, Mt5Terminal, PullEvent,
     PullStage,
 };
+use crate::picker::{analog_clock_picker, calendar_grid, date_picker_button, DateTimePickerState};
 use crate::storage::{
-    datasets_dir, delete_dataset_from_library, load_dataset_from_library, load_session,
-    open_data_folder_in_explorer, save_dataset_to_library, save_session, SavedDatasetEntry,
-    SessionState,
+    compute_missing_ranges, datasets_dir, delete_dataset_from_library, load_dataset_from_library,
+    load_session, open_data_folder_in_explorer, save_merged_dataset_to_library, save_session,
+    SavedDatasetEntry, SessionState,
 };
 use chrono::Local;
 use egui::{Color32, Pos2, Rect, RichText, ScrollArea, Ui, Vec2};
@@ -61,9 +63,14 @@ pub struct SimulatorApp {
     cached_bars: Vec<Bar>,
     cached_bars_tick_idx: usize,
     cached_bars_tf: Timeframe,
+    tick_prev_price: Option<f64>,
+    tick_last_dir: i64,
+    tick_cvd: i64,
     is_playing: bool,
     speed_idx: usize,
     last_tick_time: Instant,
+    jump_to_input: String,
+    jump_picker: DateTimePickerState,
 
     // Trading account & order entry
     balance_input: String,
@@ -140,9 +147,14 @@ impl SimulatorApp {
             cached_bars: Vec::new(),
             cached_bars_tick_idx: 0,
             cached_bars_tf: Timeframe::M15,
+            tick_prev_price: None,
+            tick_last_dir: 1,
+            tick_cvd: 0,
             is_playing: false,
             speed_idx: 1,
             last_tick_time: Instant::now(),
+            jump_to_input: String::new(),
+            jump_picker: DateTimePickerState::default(),
             balance_input: "10000".to_string(),
             account: AccountState::new(10_000.0),
             lots_input: 0.10,
@@ -283,34 +295,26 @@ impl SimulatorApp {
         {
             self.cached_bars =
                 build_bars_from_ticks(&ds.ticks[..=idx], self.timeframe, ds.specs.point);
+            self.tick_prev_price = Some(ds.ticks[idx].bid);
+            self.tick_last_dir = self
+                .cached_bars
+                .last()
+                .map(|b| if b.delta >= 0 { 1 } else { -1 })
+                .unwrap_or(1);
+            self.tick_cvd = self.cached_bars.last().map(|b| b.cvd).unwrap_or(0);
         } else if idx > self.cached_bars_tick_idx {
             let tf_sec = self.timeframe.seconds();
             let point = ds.specs.point;
             for &t in &ds.ticks[(self.cached_bars_tick_idx + 1)..=idx] {
-                let price = t.bid;
-                let bucket = t.time_sec().div_euclid(tf_sec) * tf_sec;
-                let spr = t.spread_points(point);
-                if let Some(last) = self.cached_bars.last_mut().filter(|b| b.time == bucket) {
-                    if price > last.high {
-                        last.high = price;
-                    }
-                    if price < last.low {
-                        last.low = price;
-                    }
-                    last.close = price;
-                    last.tick_volume += 1;
-                    last.spread = spr;
-                } else {
-                    self.cached_bars.push(Bar {
-                        time: bucket,
-                        open: price,
-                        high: price,
-                        low: price,
-                        close: price,
-                        tick_volume: 1,
-                        spread: spr,
-                    });
-                }
+                push_tick_to_bars(
+                    &mut self.cached_bars,
+                    t,
+                    tf_sec,
+                    point,
+                    &mut self.tick_prev_price,
+                    &mut self.tick_last_dir,
+                    &mut self.tick_cvd,
+                );
             }
         }
         self.cached_bars_tick_idx = idx;
@@ -319,14 +323,20 @@ impl SimulatorApp {
 
     fn apply_dataset(&mut self, mut ds: Dataset, save_to_lib: bool, existing_file: Option<String>) {
         ds.ensure_ticks();
+        let mut merged_note = String::new();
         if save_to_lib {
-            match save_dataset_to_library(&ds) {
-                Ok(entry) => {
-                    let file_name = entry.file_name.clone();
-                    self.catalog.retain(|e| e.file_name != file_name);
-                    self.catalog.insert(0, entry);
-                    self.active_dataset_file = Some(file_name);
-                    self.log(format!("Saved ticks locally under {}", datasets_dir().display()));
+            match save_merged_dataset_to_library(ds.clone(), &mut self.catalog) {
+                Ok((entry, merged_ds, merged_count)) => {
+                    ds = merged_ds;
+                    self.active_dataset_file = Some(entry.file_name);
+                    if merged_count > 0 {
+                        merged_note = format!(" [merged with {} existing file(s)]", merged_count);
+                    }
+                    self.log(format!(
+                        "Saved ticks locally under {}{}",
+                        datasets_dir().display(),
+                        merged_note
+                    ));
                 }
                 Err(e) => {
                     self.log(format!("Failed to save dataset locally: {}", e));
@@ -341,14 +351,15 @@ impl SimulatorApp {
             .lots_input
             .clamp(ds.specs.volume_min, ds.specs.volume_max);
         let msg = format!(
-            "Loaded {} — {} ticks ({})",
+            "Loaded {} — {} ticks ({}){}",
             ds.specs.symbol,
             ds.ticks.len(),
             if ds.broker.is_empty() {
                 ds.source.as_str()
             } else {
                 ds.broker.as_str()
-            }
+            },
+            merged_note
         );
         self.dataset = Some(ds);
         self.current_tick_idx = initial_tick_idx;
@@ -414,6 +425,80 @@ impl SimulatorApp {
         self.is_playing = false;
         self.current_tick_idx = self.current_tick_idx.saturating_sub(count);
         self.refresh_bars_cache();
+    }
+
+    fn jump_to_date(&mut self) {
+        let Some(ds) = &self.dataset else {
+            self.set_status("No tick data loaded to jump within.", true);
+            return;
+        };
+        if ds.ticks.is_empty() {
+            return;
+        }
+        let raw = self.jump_to_input.trim();
+        if raw.is_empty() {
+            return;
+        }
+
+        let target_msc = if let Ok(dt) =
+            chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
+        {
+            dt.and_utc().timestamp_millis()
+        } else if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M") {
+            dt.and_utc().timestamp_millis()
+        } else if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+            d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis()
+        } else {
+            self.set_status(
+                format!(
+                    "Invalid Jump date '{}'. Use YYYY-MM-DD or YYYY-MM-DD HH:MM (UTC).",
+                    raw
+                ),
+                true,
+            );
+            return;
+        };
+
+        let first_msc = ds.ticks.first().unwrap().time_msc;
+        let last_msc = ds.ticks.last().unwrap().time_msc;
+        let total_ticks = ds.ticks.len();
+        let idx = ds.ticks.partition_point(|t| t.time_msc < target_msc);
+        let clamped_idx = idx.min(total_ticks - 1);
+        let landed = ds.ticks[clamped_idx];
+
+        self.is_playing = false;
+        self.current_tick_idx = clamped_idx;
+        self.chart_state.auto_follow = true;
+        self.chart_state.pan_offset = 0.0;
+        self.refresh_bars_cache();
+        self.session_dirty = true;
+
+        if target_msc < first_msc || target_msc > last_msc {
+            let fmt = |ms: i64| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| ms.to_string())
+            };
+            self.set_status(
+                format!(
+                    "Out of range ({} → {}). Jumped to nearest: {}",
+                    fmt(first_msc),
+                    fmt(last_msc),
+                    landed.format_time_msc()
+                ),
+                false,
+            );
+        } else {
+            self.set_status(
+                format!(
+                    "Jumped to {} (tick {}/{})",
+                    landed.format_time_msc(),
+                    clamped_idx + 1,
+                    total_ticks
+                ),
+                false,
+            );
+        }
     }
 
     fn place_order(&mut self, side: OrderSide) {
@@ -499,8 +584,75 @@ impl SimulatorApp {
         };
         let symbol = self.symbol_input.trim().to_string();
         let chart_tf = self.timeframe;
-        let start_date = self.start_date_input.trim().to_string();
-        let end_date = self.end_date_input.trim().to_string();
+        let start_str = self.start_date_input.trim().to_string();
+        let end_str = self.end_date_input.trim().to_string();
+
+        let dt_from = match chrono::NaiveDate::parse_from_str(&start_str, "%Y-%m-%d") {
+            Ok(d) => d,
+            Err(_) => {
+                self.set_status(format!("Invalid From date '{}' (use YYYY-MM-DD)", start_str), true);
+                return;
+            }
+        };
+        let dt_to = match chrono::NaiveDate::parse_from_str(&end_str, "%Y-%m-%d") {
+            Ok(d) => d,
+            Err(_) => {
+                self.set_status(format!("Invalid To date '{}' (use YYYY-MM-DD)", end_str), true);
+                return;
+            }
+        };
+        if dt_to < dt_from {
+            self.set_status("'To' date must be on or after 'From' date.", true);
+            return;
+        }
+
+        // Check locally cached ranges for this symbol so we only download missing date gaps.
+        let mut existing_ranges = Vec::new();
+        let mut first_matching_file: Option<String> = None;
+        for e in &self.catalog {
+            if e.symbol.trim().eq_ignore_ascii_case(&symbol) {
+                if let (Ok(a), Ok(b)) = (
+                    chrono::NaiveDate::parse_from_str(&e.from_date, "%Y-%m-%d"),
+                    chrono::NaiveDate::parse_from_str(&e.to_date, "%Y-%m-%d"),
+                ) {
+                    existing_ranges.push((a, b));
+                    if first_matching_file.is_none() {
+                        first_matching_file = Some(e.file_name.clone());
+                    }
+                }
+            }
+        }
+        let missing = compute_missing_ranges(dt_from, dt_to, &existing_ranges);
+        if missing.is_empty() {
+            if let Some(fname) = first_matching_file {
+                match load_dataset_from_library(&fname) {
+                    Ok(ds) => {
+                        self.apply_dataset(ds, false, Some(fname));
+                        self.set_status(
+                            format!("{} {}..{} already cached — loaded from disk.", symbol, dt_from, dt_to),
+                            false,
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        self.log(format!("Cache miss ({}); falling back to MT5 pull.", e));
+                    }
+                }
+            }
+        }
+        let ranges_to_pull = if missing.is_empty() {
+            vec![(dt_from, dt_to)]
+        } else {
+            missing
+        };
+        if !existing_ranges.is_empty() && ranges_to_pull != vec![(dt_from, dt_to)] {
+            let gap_desc = ranges_to_pull
+                .iter()
+                .map(|(a, b)| format!("{}..{}", a, b))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.log(format!("Smart cache: pulling only missing gap(s): {}", gap_desc));
+        }
 
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -513,12 +665,11 @@ impl SimulatorApp {
         self.stack_trace.clear();
 
         thread::spawn(move || {
-            pull_ticks_from_mt5_range(
+            pull_ticks_from_mt5_ranges(
                 &term.exe_path,
                 &symbol,
                 chart_tf,
-                &start_date,
-                &end_date,
+                &ranges_to_pull,
                 &tx,
                 cancel,
             );
@@ -707,10 +858,14 @@ impl SimulatorApp {
             }
 
             ui.label("From:");
-            ui.add(egui::TextEdit::singleline(&mut self.start_date_input).desired_width(84.0));
+            if date_picker_button(ui, "from_date", &mut self.start_date_input, 92.0) {
+                self.session_dirty = true;
+            }
 
             ui.label("To:");
-            ui.add(egui::TextEdit::singleline(&mut self.end_date_input).desired_width(84.0));
+            if date_picker_button(ui, "to_date", &mut self.end_date_input, 92.0) {
+                self.session_dirty = true;
+            }
 
             if self.pull_in_progress {
                 if ui
@@ -833,6 +988,102 @@ impl SimulatorApp {
                         total
                     ));
                 }
+
+                ui.separator();
+                ui.label("Jump:");
+                let jump_popup_id = ui.make_persistent_id("jump_datetime_popup");
+                let jump_btn = ui.button(
+                    RichText::new(if self.jump_to_input.trim().is_empty() {
+                        "Pick Date & Time".to_string()
+                    } else {
+                        self.jump_to_input.clone()
+                    })
+                    .monospace(),
+                );
+                if jump_btn.clicked() {
+                    let was_open = ui.memory(|m| m.is_popup_open(jump_popup_id));
+                    if was_open {
+                        ui.memory_mut(|m| m.close_popup());
+                    } else {
+                        if let Some(t) = tick {
+                            self.jump_picker.set_from_timestamp_ms(t.time_msc);
+                            self.jump_to_input = self.jump_picker.format_datetime();
+                        }
+                        ui.memory_mut(|m| m.open_popup(jump_popup_id));
+                    }
+                }
+
+                let ds_bounds = self.dataset.as_ref().and_then(|ds| {
+                    let first = ds.ticks.first()?.time_msc;
+                    let last = ds.ticks.last()?.time_msc;
+                    let lo = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(first)?.date_naive();
+                    let hi = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(last)?.date_naive();
+                    Some((lo, hi))
+                });
+
+                if ui.memory(|m| m.is_popup_open(jump_popup_id)) {
+                    let pos = jump_btn.rect.left_bottom() + Vec2::new(0.0, 2.0);
+                    let mut do_jump = false;
+                    let area_resp = egui::Area::new(jump_popup_id)
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(pos)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_max_width(400.0);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        let (lo, hi) = ds_bounds
+                                            .map(|(a, b)| (Some(a), Some(b)))
+                                            .unwrap_or((None, None));
+                                        if let Some(d) = calendar_grid(
+                                            ui,
+                                            &mut self.jump_picker.view_year,
+                                            &mut self.jump_picker.view_month,
+                                            self.jump_picker.selected_date,
+                                            lo,
+                                            hi,
+                                        ) {
+                                            self.jump_picker.selected_date = d;
+                                            self.jump_to_input = self.jump_picker.format_datetime();
+                                        }
+                                    });
+                                    ui.separator();
+                                    ui.vertical(|ui| {
+                                        analog_clock_picker(
+                                            ui,
+                                            &mut self.jump_picker.hour,
+                                            &mut self.jump_picker.minute,
+                                            &mut self.jump_picker.second,
+                                            &mut self.jump_picker.clock_mode,
+                                        );
+                                        self.jump_to_input = self.jump_picker.format_datetime();
+                                    });
+                                });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.monospace(self.jump_picker.format_datetime());
+                                    if ui.button(RichText::new("Jump").strong()).clicked() {
+                                        do_jump = true;
+                                    }
+                                    if ui.small_button("Close").clicked() {
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                });
+                            });
+                        });
+
+                    if do_jump {
+                        self.jump_to_input = self.jump_picker.format_datetime();
+                        self.jump_to_date();
+                        ui.memory_mut(|m| m.close_popup());
+                    } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        || (ui.input(|i| i.pointer.any_click())
+                            && !jump_btn.hovered()
+                            && !area_resp.response.hovered())
+                    {
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
             }
         });
     }
@@ -922,6 +1173,13 @@ impl SimulatorApp {
                 self.chart_state.reset_view();
             }
             ui.checkbox(&mut self.chart_state.auto_follow, "Follow");
+            ui.separator();
+            ui.toggle_value(&mut self.chart_state.show_volume_profile, "Profile")
+                .on_hover_text("Toggle Visible-Range Volume Profile (POC / VAH / VAL)");
+            ui.toggle_value(&mut self.chart_state.show_delta_cvd, "Delta/CVD")
+                .on_hover_text("Toggle Tick Delta & Cumulative Volume Delta sub-panel");
+            ui.toggle_value(&mut self.chart_state.show_trade_history, "Trades")
+                .on_hover_text("Toggle closed trade history markers on the chart");
         });
     }
 
@@ -1600,12 +1858,21 @@ impl eframe::App for SimulatorApp {
             ui.separator();
 
             let chart_action = if let (Some(ds), Some(tick)) = (&self.dataset, self.current_tick()) {
+                let safe_idx = self.current_tick_idx.min(ds.ticks.len().saturating_sub(1));
+                let replay_ticks = if ds.ticks.is_empty() {
+                    &[][..]
+                } else {
+                    &ds.ticks[..=safe_idx]
+                };
                 let out = show_chart(
                     ui,
                     &mut self.chart_state,
                     &self.cached_bars,
+                    replay_ticks,
+                    self.timeframe,
                     &ds.specs,
                     &self.account.positions,
+                    &self.account.closed_trades,
                     self.lots_input,
                     self.account.balance,
                     tick.bid,
@@ -1618,7 +1885,10 @@ impl eframe::App for SimulatorApp {
                     ui,
                     &mut self.chart_state,
                     &[],
+                    &[],
+                    self.timeframe,
                     &empty_specs,
+                    &[],
                     &[],
                     self.lots_input,
                     self.account.balance,

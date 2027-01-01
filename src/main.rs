@@ -2,6 +2,7 @@ mod app;
 mod chart;
 mod model;
 mod mt5;
+mod picker;
 mod storage;
 
 use app::SimulatorApp;
@@ -89,5 +90,65 @@ mod tests {
         let tick = Tick { time_msc: 100_000, bid: 2650.0, ask: 2650.2, volume: 1.0 };
         assert!((acc.used_margin(&specs) - 265.0).abs() < 1e-6);
         assert!((acc.free_margin(&specs, tick) - 9_735.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tick_delta_and_cvd_follow_tick_rule() {
+        let ticks = vec![
+            Tick { time_msc: 60_000, bid: 2650.0, ask: 2650.2, volume: 0.0 }, // first tick -> +1
+            Tick { time_msc: 61_000, bid: 2651.0, ask: 2651.2, volume: 0.0 }, // up -> +1
+            Tick { time_msc: 62_000, bid: 2651.0, ask: 2651.2, volume: 0.0 }, // flat -> +1
+            Tick { time_msc: 120_000, bid: 2650.5, ask: 2650.7, volume: 0.0 }, // down -> -1
+        ];
+        let bars = build_bars_from_ticks(&ticks, Timeframe::M1, 0.01);
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].buy_ticks, 3);
+        assert_eq!(bars[0].sell_ticks, 0);
+        assert_eq!(bars[0].delta, 3);
+        assert_eq!(bars[0].cvd, 3);
+        assert_eq!(bars[1].buy_ticks, 0);
+        assert_eq!(bars[1].sell_ticks, 1);
+        assert_eq!(bars[1].delta, -1);
+        assert_eq!(bars[1].cvd, 2);
+    }
+
+    #[test]
+    fn missing_ranges_handles_prefix_suffix_and_covered() {
+        use super::storage::compute_missing_ranges;
+        use chrono::NaiveDate;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        // Dec 1..31 exists; user asks Nov 1..Dec 31 -> only Nov 1..30 missing
+        let m1 = compute_missing_ranges(d(2026, 11, 1), d(2026, 12, 31), &[(d(2026, 12, 1), d(2026, 12, 31))]);
+        assert_eq!(m1, vec![(d(2026, 11, 1), d(2026, 11, 30))]);
+
+        // Dec 1..31 exists; user asks Nov 1..Jan 15 -> prefix + suffix missing
+        let m2 = compute_missing_ranges(d(2026, 11, 1), d(2027, 1, 15), &[(d(2026, 12, 1), d(2026, 12, 31))]);
+        assert_eq!(
+            m2,
+            vec![(d(2026, 11, 1), d(2026, 11, 30)), (d(2027, 1, 1), d(2027, 1, 15))]
+        );
+
+        // Dec 1..31 exists; user asks Dec 5..20 -> nothing missing
+        let m3 = compute_missing_ranges(d(2026, 12, 5), d(2026, 12, 20), &[(d(2026, 12, 1), d(2026, 12, 31))]);
+        assert!(m3.is_empty());
+    }
+
+    #[test]
+    fn merge_ticks_sorts_and_deduplicates_boundaries() {
+        use super::storage::merge_ticks;
+        let a = vec![
+            Tick { time_msc: 2000, bid: 10.0, ask: 10.2, volume: 0.0 },
+            Tick { time_msc: 3000, bid: 10.5, ask: 10.7, volume: 0.0 },
+        ];
+        let b = vec![
+            Tick { time_msc: 1000, bid: 9.8, ask: 10.0, volume: 0.0 },
+            Tick { time_msc: 2000, bid: 10.0, ask: 10.2, volume: 0.0 }, // duplicate boundary
+        ];
+        let merged = merge_ticks(&a, &b);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].time_msc, 1000);
+        assert_eq!(merged[1].time_msc, 2000);
+        assert_eq!(merged[2].time_msc, 3000);
     }
 }
