@@ -1,0 +1,1302 @@
+use crate::model::{Bar, OrderSide, Position, RrPlan, SymbolSpecs};
+use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeKind {
+    Rectangle,
+    Triangle,
+    Circle,
+}
+
+impl ShapeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeKind::Rectangle => "Rectangle",
+            ShapeKind::Triangle => "Triangle",
+            ShapeKind::Circle => "Circle",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartTool {
+    Cursor,
+    Crosshair,
+    VerticalLine,
+    HorizontalLine,
+    Trendline,
+    Channel,
+    Fibonacci,
+    Text,
+    Shape(ShapeKind),
+    LongRr,
+    ShortRr,
+    Measure,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChartPoint {
+    pub time: i64,
+    pub price: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum Drawing {
+    VerticalLine {
+        time: i64,
+        color: Color32,
+    },
+    HorizontalLine {
+        price: f64,
+        color: Color32,
+    },
+    Trendline {
+        a: ChartPoint,
+        b: ChartPoint,
+        color: Color32,
+    },
+    Channel {
+        a: ChartPoint,
+        b: ChartPoint,
+        offset_price: f64,
+        color: Color32,
+    },
+    Fibonacci {
+        a: ChartPoint,
+        b: ChartPoint,
+        color: Color32,
+    },
+    Text {
+        at: ChartPoint,
+        text: String,
+        color: Color32,
+    },
+    Shape {
+        kind: ShapeKind,
+        a: ChartPoint,
+        b: ChartPoint,
+        color: Color32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    PanPlot,
+    ScalePriceAxis,
+    ScaleTimeAxis,
+    PositionEntry(u64),
+    PositionSl(u64),
+    PositionTp(u64),
+    RrEntry,
+    RrSl,
+    RrTp,
+    MeasureEnd,
+    DrawingB(usize),
+}
+
+pub struct ChartState {
+    pub visible_bars: f32,
+    /// Offset from the rightmost (current) bar. 0 = latest bar on right edge.
+    pub pan_offset: f32,
+    /// Vertical zoom factor (1.0 = auto fit). Dragging the price axis adjusts this.
+    pub y_scale: f64,
+    /// Vertical price pan offset in price units (active when user pans vertically).
+    pub y_pan_offset: f64,
+    pub auto_follow: bool,
+    pub auto_scale_y: bool,
+    pub tool: ChartTool,
+    pub last_shape: ShapeKind,
+    pub text_draft: String,
+    pub drawings: Vec<Drawing>,
+    pub rr_plan: Option<RrPlan>,
+    measure_start: Option<(usize, f64)>,
+    measure_end: Option<(usize, f64)>,
+    active_drag: Option<DragTarget>,
+    drag_start_pos: Pos2,
+    drag_start_pan_x: f32,
+    drag_start_visible: f32,
+    drag_start_y_scale: f64,
+    drag_start_y_pan: f64,
+    drag_price_span_snapshot: f64,
+}
+
+impl Default for ChartState {
+    fn default() -> Self {
+        Self {
+            visible_bars: 90.0,
+            pan_offset: 0.0,
+            y_scale: 1.0,
+            y_pan_offset: 0.0,
+            auto_follow: true,
+            auto_scale_y: true,
+            tool: ChartTool::Cursor,
+            last_shape: ShapeKind::Rectangle,
+            text_draft: "Note".to_string(),
+            drawings: Vec::new(),
+            rr_plan: None,
+            measure_start: None,
+            measure_end: None,
+            active_drag: None,
+            drag_start_pos: Pos2::ZERO,
+            drag_start_pan_x: 0.0,
+            drag_start_visible: 90.0,
+            drag_start_y_scale: 1.0,
+            drag_start_y_pan: 0.0,
+            drag_price_span_snapshot: 10.0,
+        }
+    }
+}
+
+impl ChartState {
+    pub fn clear_drawings(&mut self) {
+        self.drawings.clear();
+        self.rr_plan = None;
+        self.measure_start = None;
+        self.measure_end = None;
+    }
+
+    pub fn undo_drawing(&mut self) {
+        self.drawings.pop();
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.visible_bars = (self.visible_bars * 0.85).max(12.0);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.visible_bars = (self.visible_bars * 1.18).min(500.0);
+    }
+
+    pub fn reset_view(&mut self) {
+        self.auto_scale_y = true;
+        self.y_scale = 1.0;
+        self.y_pan_offset = 0.0;
+        self.auto_follow = true;
+        self.pan_offset = 0.0;
+    }
+}
+
+pub struct ChartOutput {
+    pub sl_tp_modified: Option<(u64, Option<f64>, Option<f64>)>,
+    pub rr_plan_changed: bool,
+}
+
+const BG_COLOR: Color32 = Color32::from_rgb(16, 19, 25);
+const GRID_COLOR: Color32 = Color32::from_rgb(30, 35, 45);
+const AXIS_TEXT_COLOR: Color32 = Color32::from_rgb(150, 160, 175);
+const BULL_COLOR: Color32 = Color32::from_rgb(38, 166, 154);
+const BEAR_COLOR: Color32 = Color32::from_rgb(239, 83, 80);
+const CROSSHAIR_COLOR: Color32 = Color32::from_rgba_premultiplied(180, 190, 210, 100);
+const TP_COLOR: Color32 = Color32::from_rgb(46, 204, 113);
+const SL_COLOR: Color32 = Color32::from_rgb(231, 76, 60);
+const ENTRY_BUY_COLOR: Color32 = Color32::from_rgb(52, 152, 219);
+const ENTRY_SELL_COLOR: Color32 = Color32::from_rgb(243, 156, 18);
+const DRAW_COLOR: Color32 = Color32::from_rgb(66, 165, 245);
+const FIB_LEVELS: [f64; 7] = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
+
+pub fn show_chart(
+    ui: &mut Ui,
+    state: &mut ChartState,
+    bars: &[Bar],
+    specs: &SymbolSpecs,
+    positions: &[Position],
+    lots: f64,
+    balance: f64,
+    live_bid: f64,
+    live_ask: f64,
+) -> ChartOutput {
+    let mut output = ChartOutput {
+        sl_tp_modified: None,
+        rr_plan_changed: false,
+    };
+
+    let available = ui.available_size();
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(available.x.max(200.0), available.y.max(200.0)),
+        Sense::click_and_drag(),
+    );
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, BG_COLOR);
+
+    if bars.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "No tick data loaded. Pull from MT5 or click 'Load Sample'.",
+            FontId::proportional(15.0),
+            AXIS_TEXT_COLOR,
+        );
+        return output;
+    }
+
+    let price_axis_w = 82.0;
+    let time_axis_h = 28.0;
+    let plot_rect = Rect::from_min_max(
+        rect.min + Vec2::new(6.0, 10.0),
+        Pos2::new(rect.max.x - price_axis_w, rect.max.y - time_axis_h),
+    );
+    let price_axis_rect = Rect::from_min_max(
+        Pos2::new(plot_rect.max.x, rect.min.y),
+        Pos2::new(rect.max.x, plot_rect.max.y),
+    );
+    let time_axis_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x, plot_rect.max.y),
+        Pos2::new(plot_rect.max.x, rect.max.y),
+    );
+
+    if plot_rect.width() < 50.0 || plot_rect.height() < 50.0 {
+        return output;
+    }
+
+    // Cursor hints for axis drag-scaling
+    if let Some(hover) = response.hover_pos() {
+        if price_axis_rect.contains(hover) {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        } else if time_axis_rect.contains(hover) {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        } else if state.tool != ChartTool::Cursor {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+    }
+
+    // Double-click price or time axis to reset scale
+    if response.double_clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if price_axis_rect.contains(pos) {
+                state.auto_scale_y = true;
+                state.y_scale = 1.0;
+                state.y_pan_offset = 0.0;
+            } else if time_axis_rect.contains(pos) {
+                state.visible_bars = 90.0;
+                state.auto_follow = true;
+                state.pan_offset = 0.0;
+            }
+        }
+    }
+
+    // Scroll wheel zoom on plot
+    if response.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.5 {
+            if scroll_y > 0.0 {
+                state.zoom_in();
+            } else {
+                state.zoom_out();
+            }
+        }
+    }
+
+    if state.auto_follow {
+        state.pan_offset = 0.0;
+    }
+
+    let visible = state.visible_bars.round().max(10.0) as usize;
+    let max_offset = bars.len().saturating_sub(3) as f32;
+    state.pan_offset = state.pan_offset.clamp(0.0, max_offset);
+
+    let right_pad_bars = (visible as f32 * 0.14).round() as usize;
+    let effective_end = bars
+        .len()
+        .saturating_sub(state.pan_offset.round() as usize)
+        .max(1);
+    let total_slots = visible + right_pad_bars;
+    let start_idx = effective_end.saturating_sub(visible);
+    let slice = &bars[start_idx..effective_end.min(bars.len())];
+    if slice.is_empty() {
+        return output;
+    }
+
+    let bar_slot_w = plot_rect.width() / total_slots as f32;
+    let body_w = (bar_slot_w * 0.65).clamp(2.0, 18.0);
+
+    // Compute auto price bounds
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    for b in slice {
+        min_p = min_p.min(b.low);
+        max_p = max_p.max(b.high);
+    }
+    for pos in positions {
+        min_p = min_p.min(pos.entry_price);
+        max_p = max_p.max(pos.entry_price);
+        if let Some(sl) = pos.sl {
+            min_p = min_p.min(sl);
+            max_p = max_p.max(sl);
+        }
+        if let Some(tp) = pos.tp {
+            min_p = min_p.min(tp);
+            max_p = max_p.max(tp);
+        }
+    }
+    if let Some(rr) = &state.rr_plan {
+        min_p = min_p.min(rr.entry).min(rr.sl).min(rr.tp);
+        max_p = max_p.max(rr.entry).max(rr.sl).max(rr.tp);
+    }
+    if !min_p.is_finite() || !max_p.is_finite() {
+        return output;
+    }
+
+    let base_span = (max_p - min_p).max(specs.point * 25.0);
+    let mid_p = (min_p + max_p) * 0.5;
+    let scaled_span = (base_span * 1.16) / state.y_scale.clamp(0.1, 20.0);
+    min_p = mid_p - scaled_span * 0.5 + state.y_pan_offset;
+    max_p = mid_p + scaled_span * 0.5 + state.y_pan_offset;
+    let price_span = (max_p - min_p).max(specs.point * 5.0);
+
+    let price_to_y = |price: f64| -> f32 {
+        let t = ((price - min_p) / price_span) as f32;
+        plot_rect.max.y - t * plot_rect.height()
+    };
+    let y_to_price = |y: f32| -> f64 {
+        let t = ((plot_rect.max.y - y) / plot_rect.height()) as f64;
+        min_p + t * price_span
+    };
+    let slot_to_x = |local_idx: usize| -> f32 {
+        plot_rect.min.x + (local_idx as f32 + 0.5) * bar_slot_w
+    };
+    let time_to_x = |time: i64| -> f32 {
+        let first_t = slice[0].time;
+        let last_t = slice[slice.len() - 1].time;
+        if slice.len() == 1 || last_t == first_t {
+            return slot_to_x(0);
+        }
+        // Binary search closest bar; extrapolate past edges using timeframe average spacing
+        match slice.binary_search_by_key(&time, |b| b.time) {
+            Ok(i) => slot_to_x(i),
+            Err(i) => {
+                let avg_dt = ((last_t - first_t) as f64 / (slice.len() - 1) as f64).max(1.0);
+                if i == 0 {
+                    let delta = (time - first_t) as f64 / avg_dt;
+                    plot_rect.min.x + (delta as f32 + 0.5) * bar_slot_w
+                } else if i >= slice.len() {
+                    let delta = (time - last_t) as f64 / avg_dt;
+                    slot_to_x(slice.len() - 1) + delta as f32 * bar_slot_w
+                } else {
+                    let t0 = slice[i - 1].time;
+                    let t1 = slice[i].time;
+                    let frac = ((time - t0) as f64 / (t1 - t0).max(1) as f64) as f32;
+                    slot_to_x(i - 1) + frac * bar_slot_w
+                }
+            }
+        }
+    };
+    let x_to_abs_idx = |x: f32| -> usize {
+        let slot = ((x - plot_rect.min.x) / bar_slot_w).floor().max(0.0) as usize;
+        (start_idx + slot).min(bars.len().saturating_sub(1))
+    };
+    let x_to_time = |x: f32| -> i64 {
+        let abs_i = x_to_abs_idx(x);
+        bars[abs_i].time
+    };
+    let round_price = |p: f64| -> f64 {
+        let factor = 10_f64.powi(specs.digits as i32);
+        (p * factor).round() / factor
+    };
+
+    // Gridlines & price axis
+    painter.rect_filled(price_axis_rect, 0.0, Color32::from_rgb(19, 23, 30));
+    painter.rect_filled(time_axis_rect, 0.0, Color32::from_rgb(19, 23, 30));
+
+    let h_steps = 7;
+    for i in 0..=h_steps {
+        let t = i as f32 / h_steps as f32;
+        let y = plot_rect.min.y + t * plot_rect.height();
+        let price = y_to_price(y);
+        painter.line_segment(
+            [Pos2::new(plot_rect.min.x, y), Pos2::new(plot_rect.max.x, y)],
+            Stroke::new(1.0, GRID_COLOR),
+        );
+        painter.text(
+            Pos2::new(plot_rect.max.x + 6.0, y),
+            Align2::LEFT_CENTER,
+            specs.format_price(price),
+            FontId::monospace(11.0),
+            AXIS_TEXT_COLOR,
+        );
+    }
+
+    let v_steps = 6.min(slice.len().max(1));
+    let step_idx = (slice.len() / v_steps.max(1)).max(1);
+    for (local_i, bar) in slice.iter().enumerate().step_by(step_idx) {
+        let x = slot_to_x(local_i);
+        painter.line_segment(
+            [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
+            Stroke::new(1.0, GRID_COLOR),
+        );
+        painter.text(
+            Pos2::new(x, plot_rect.max.y + 14.0),
+            Align2::CENTER_CENTER,
+            bar.format_short_time(),
+            FontId::monospace(10.0),
+            AXIS_TEXT_COLOR,
+        );
+    }
+
+    painter.line_segment(
+        [
+            Pos2::new(plot_rect.max.x, rect.min.y),
+            Pos2::new(plot_rect.max.x, rect.max.y),
+        ],
+        Stroke::new(1.0, Color32::from_rgb(50, 58, 72)),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.min.x, plot_rect.max.y),
+            Pos2::new(rect.max.x, plot_rect.max.y),
+        ],
+        Stroke::new(1.0, Color32::from_rgb(50, 58, 72)),
+    );
+
+    // Clip candlesticks & drawings to plot_rect
+    let plot_painter = painter.with_clip_rect(plot_rect);
+
+    for (local_i, bar) in slice.iter().enumerate() {
+        let x = slot_to_x(local_i);
+        let color = if bar.close >= bar.open {
+            BULL_COLOR
+        } else {
+            BEAR_COLOR
+        };
+        let y_high = price_to_y(bar.high);
+        let y_low = price_to_y(bar.low);
+        let y_open = price_to_y(bar.open);
+        let y_close = price_to_y(bar.close);
+        plot_painter.line_segment(
+            [Pos2::new(x, y_high), Pos2::new(x, y_low)],
+            Stroke::new(1.2, color),
+        );
+        let top = y_open.min(y_close);
+        let bottom = y_open.max(y_close);
+        let body_h = (bottom - top).max(1.5);
+        plot_painter.rect_filled(
+            Rect::from_min_size(Pos2::new(x - body_w * 0.5, top), Vec2::new(body_w, body_h)),
+            0.5,
+            color,
+        );
+    }
+
+    // Live Bid/Ask lines
+    let cur_bar = &bars[bars.len() - 1];
+    let bid_y = price_to_y(live_bid);
+    let ask_y = price_to_y(live_ask);
+    draw_dashed_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, bid_y, BULL_COLOR, 1.0);
+    draw_dashed_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, ask_y, BEAR_COLOR, 0.8);
+    draw_price_badge(
+        &painter,
+        plot_rect.max.x + 2.0,
+        bid_y,
+        price_axis_w - 4.0,
+        &specs.format_price(live_bid),
+        BULL_COLOR,
+        Color32::WHITE,
+    );
+
+    // Handle interactions
+    let pointer_pos = response.interact_pointer_pos().or_else(|| response.hover_pos());
+
+    if response.drag_started() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            state.drag_start_pos = pos;
+            state.drag_start_pan_x = state.pan_offset;
+            state.drag_start_visible = state.visible_bars;
+            state.drag_start_y_scale = state.y_scale;
+            state.drag_start_y_pan = state.y_pan_offset;
+            state.drag_price_span_snapshot = price_span;
+
+            if price_axis_rect.contains(pos) {
+                state.active_drag = Some(DragTarget::ScalePriceAxis);
+                state.auto_scale_y = false;
+            } else if time_axis_rect.contains(pos) {
+                state.active_drag = Some(DragTarget::ScaleTimeAxis);
+            } else if plot_rect.contains(pos) {
+                match state.tool {
+                    ChartTool::Measure => {
+                        let anchor = (x_to_abs_idx(pos.x), round_price(y_to_price(pos.y)));
+                        state.measure_start = Some(anchor);
+                        state.measure_end = Some(anchor);
+                        state.active_drag = Some(DragTarget::MeasureEnd);
+                    }
+                    ChartTool::Trendline => {
+                        let pt = ChartPoint {
+                            time: x_to_time(pos.x),
+                            price: round_price(y_to_price(pos.y)),
+                        };
+                        let idx = state.drawings.len();
+                        state.drawings.push(Drawing::Trendline {
+                            a: pt.clone(),
+                            b: pt,
+                            color: DRAW_COLOR,
+                        });
+                        state.active_drag = Some(DragTarget::DrawingB(idx));
+                    }
+                    ChartTool::Channel => {
+                        let pt = ChartPoint {
+                            time: x_to_time(pos.x),
+                            price: round_price(y_to_price(pos.y)),
+                        };
+                        let idx = state.drawings.len();
+                        let offset = (price_span * 0.12).max(specs.point * 20.0);
+                        state.drawings.push(Drawing::Channel {
+                            a: pt.clone(),
+                            b: pt,
+                            offset_price: offset,
+                            color: DRAW_COLOR,
+                        });
+                        state.active_drag = Some(DragTarget::DrawingB(idx));
+                    }
+                    ChartTool::Fibonacci => {
+                        let pt = ChartPoint {
+                            time: x_to_time(pos.x),
+                            price: round_price(y_to_price(pos.y)),
+                        };
+                        let idx = state.drawings.len();
+                        state.drawings.push(Drawing::Fibonacci {
+                            a: pt.clone(),
+                            b: pt,
+                            color: Color32::from_rgb(241, 196, 15),
+                        });
+                        state.active_drag = Some(DragTarget::DrawingB(idx));
+                    }
+                    ChartTool::Shape(kind) => {
+                        let pt = ChartPoint {
+                            time: x_to_time(pos.x),
+                            price: round_price(y_to_price(pos.y)),
+                        };
+                        let idx = state.drawings.len();
+                        state.drawings.push(Drawing::Shape {
+                            kind,
+                            a: pt.clone(),
+                            b: pt,
+                            color: DRAW_COLOR,
+                        });
+                        state.active_drag = Some(DragTarget::DrawingB(idx));
+                    }
+                    _ => {
+                        state.active_drag = hit_test_drag_target(
+                            pos,
+                            plot_rect,
+                            positions,
+                            &state.rr_plan,
+                            &price_to_y,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if response.dragged() {
+        if let (Some(drag), Some(pos)) = (state.active_drag, pointer_pos) {
+            match drag {
+                DragTarget::ScalePriceAxis => {
+                    let dy = pos.y - state.drag_start_pos.y;
+                    let factor = (1.0 - dy as f64 * 0.008).clamp(0.15, 6.0);
+                    state.y_scale = (state.drag_start_y_scale * factor).clamp(0.1, 20.0);
+                }
+                DragTarget::ScaleTimeAxis => {
+                    let dx = pos.x - state.drag_start_pos.x;
+                    // Drag left zooms out (more bars); drag right zooms in (fewer bars)
+                    let factor = (1.0 - dx * 0.006).clamp(0.25, 4.0);
+                    state.visible_bars = (state.drag_start_visible * factor).clamp(12.0, 500.0);
+                }
+                DragTarget::PanPlot => {
+                    let dx = pos.x - state.drag_start_pos.x;
+                    let delta_bars = dx / bar_slot_w;
+                    let new_offset = (state.drag_start_pan_x + delta_bars).clamp(0.0, max_offset);
+                    state.pan_offset = new_offset;
+                    state.auto_follow = new_offset < 0.5;
+
+                    let dy = pos.y - state.drag_start_pos.y;
+                    if !state.auto_scale_y || dy.abs() > 14.0 {
+                        state.auto_scale_y = false;
+                        let price_delta =
+                            (dy as f64 / plot_rect.height() as f64) * state.drag_price_span_snapshot;
+                        state.y_pan_offset = state.drag_start_y_pan + price_delta;
+                    }
+                }
+                DragTarget::PositionEntry(id) => {
+                    let target_px = round_price(y_to_price(pos.y));
+                    if let Some(p) = positions.iter().find(|p| p.id == id) {
+                        let is_tp = match p.side {
+                            OrderSide::Buy => target_px > p.entry_price,
+                            OrderSide::Sell => target_px < p.entry_price,
+                        };
+                        if is_tp {
+                            output.sl_tp_modified = Some((id, p.sl, Some(target_px)));
+                        } else {
+                            output.sl_tp_modified = Some((id, Some(target_px), p.tp));
+                        }
+                    }
+                }
+                DragTarget::PositionSl(id) => {
+                    let new_sl = round_price(y_to_price(pos.y));
+                    if let Some(p) = positions.iter().find(|p| p.id == id) {
+                        output.sl_tp_modified = Some((id, Some(new_sl), p.tp));
+                    }
+                }
+                DragTarget::PositionTp(id) => {
+                    let new_tp = round_price(y_to_price(pos.y));
+                    if let Some(p) = positions.iter().find(|p| p.id == id) {
+                        output.sl_tp_modified = Some((id, p.sl, Some(new_tp)));
+                    }
+                }
+                DragTarget::RrEntry => {
+                    if let Some(rr) = state.rr_plan.as_mut() {
+                        let new_entry = round_price(y_to_price(pos.y));
+                        let diff = new_entry - rr.entry;
+                        rr.entry = new_entry;
+                        rr.sl = round_price(rr.sl + diff);
+                        rr.tp = round_price(rr.tp + diff);
+                        output.rr_plan_changed = true;
+                    }
+                }
+                DragTarget::RrSl => {
+                    if let Some(rr) = state.rr_plan.as_mut() {
+                        rr.sl = round_price(y_to_price(pos.y));
+                        output.rr_plan_changed = true;
+                    }
+                }
+                DragTarget::RrTp => {
+                    if let Some(rr) = state.rr_plan.as_mut() {
+                        rr.tp = round_price(y_to_price(pos.y));
+                        output.rr_plan_changed = true;
+                    }
+                }
+                DragTarget::MeasureEnd => {
+                    state.measure_end = Some((x_to_abs_idx(pos.x), round_price(y_to_price(pos.y))));
+                }
+                DragTarget::DrawingB(idx) => {
+                    let pt = ChartPoint {
+                        time: x_to_time(pos.x),
+                        price: round_price(y_to_price(pos.y)),
+                    };
+                    if let Some(d) = state.drawings.get_mut(idx) {
+                        match d {
+                            Drawing::Trendline { b, .. }
+                            | Drawing::Channel { b, .. }
+                            | Drawing::Fibonacci { b, .. }
+                            | Drawing::Shape { b, .. } => *b = pt,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if response.drag_stopped() {
+        if matches!(state.active_drag, Some(DragTarget::DrawingB(_))) {
+            state.tool = ChartTool::Cursor;
+        }
+        state.active_drag = None;
+    }
+
+    // Single-click placement tools
+    if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if plot_rect.contains(pos) {
+                let default_dist = (price_span * 0.14).max(specs.point * 100.0);
+                match state.tool {
+                    ChartTool::VerticalLine => {
+                        state.drawings.push(Drawing::VerticalLine {
+                            time: x_to_time(pos.x),
+                            color: DRAW_COLOR,
+                        });
+                        state.tool = ChartTool::Cursor;
+                    }
+                    ChartTool::HorizontalLine => {
+                        state.drawings.push(Drawing::HorizontalLine {
+                            price: round_price(y_to_price(pos.y)),
+                            color: DRAW_COLOR,
+                        });
+                        state.tool = ChartTool::Cursor;
+                    }
+                    ChartTool::Text => {
+                        let label = if state.text_draft.trim().is_empty() {
+                            "Note".to_string()
+                        } else {
+                            state.text_draft.trim().to_string()
+                        };
+                        state.drawings.push(Drawing::Text {
+                            at: ChartPoint {
+                                time: x_to_time(pos.x),
+                                price: round_price(y_to_price(pos.y)),
+                            },
+                            text: label,
+                            color: Color32::from_rgb(230, 236, 246),
+                        });
+                        state.tool = ChartTool::Cursor;
+                    }
+                    ChartTool::LongRr => {
+                        let entry = round_price(live_ask);
+                        state.rr_plan = Some(RrPlan {
+                            side: OrderSide::Buy,
+                            entry,
+                            sl: round_price(entry - default_dist),
+                            tp: round_price(entry + default_dist * 2.0),
+                        });
+                        output.rr_plan_changed = true;
+                        state.tool = ChartTool::Cursor;
+                    }
+                    ChartTool::ShortRr => {
+                        let entry = round_price(live_bid);
+                        state.rr_plan = Some(RrPlan {
+                            side: OrderSide::Sell,
+                            entry,
+                            sl: round_price(entry + default_dist),
+                            tp: round_price(entry - default_dist * 2.0),
+                        });
+                        output.rr_plan_changed = true;
+                        state.tool = ChartTool::Cursor;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Render user drawings
+    for d in &state.drawings {
+        match d {
+            Drawing::VerticalLine { time, color } => {
+                let x = time_to_x(*time);
+                plot_painter.line_segment(
+                    [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
+                    Stroke::new(1.3, *color),
+                );
+            }
+            Drawing::HorizontalLine { price, color } => {
+                let y = price_to_y(*price);
+                plot_painter.line_segment(
+                    [Pos2::new(plot_rect.min.x, y), Pos2::new(plot_rect.max.x, y)],
+                    Stroke::new(1.3, *color),
+                );
+                draw_price_badge(
+                    &painter,
+                    plot_rect.max.x + 2.0,
+                    y,
+                    price_axis_w - 4.0,
+                    &specs.format_price(*price),
+                    *color,
+                    Color32::WHITE,
+                );
+            }
+            Drawing::Trendline { a, b, color } => {
+                let p1 = Pos2::new(time_to_x(a.time), price_to_y(a.price));
+                let p2 = Pos2::new(time_to_x(b.time), price_to_y(b.price));
+                plot_painter.line_segment([p1, p2], Stroke::new(1.8, *color));
+                plot_painter.circle_filled(p1, 3.5, *color);
+                plot_painter.circle_filled(p2, 3.5, *color);
+            }
+            Drawing::Channel {
+                a,
+                b,
+                offset_price,
+                color,
+            } => {
+                let p1 = Pos2::new(time_to_x(a.time), price_to_y(a.price));
+                let p2 = Pos2::new(time_to_x(b.time), price_to_y(b.price));
+                let p1o = Pos2::new(p1.x, price_to_y(a.price + offset_price));
+                let p2o = Pos2::new(p2.x, price_to_y(b.price + offset_price));
+                plot_painter.add(Shape::convex_polygon(
+                    vec![p1, p2, p2o, p1o],
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22),
+                    Stroke::NONE,
+                ));
+                plot_painter.line_segment([p1, p2], Stroke::new(1.6, *color));
+                plot_painter.line_segment([p1o, p2o], Stroke::new(1.6, *color));
+                plot_painter.circle_filled(p1, 3.5, *color);
+                plot_painter.circle_filled(p2, 3.5, *color);
+            }
+            Drawing::Fibonacci { a, b, color } => {
+                let x1 = time_to_x(a.time);
+                let x2 = time_to_x(b.time).max(x1 + 60.0);
+                let range = b.price - a.price;
+                for &lvl in &FIB_LEVELS {
+                    let price = b.price - range * lvl;
+                    let y = price_to_y(price);
+                    let alpha = if (lvl - 0.5).abs() < 0.01 || (lvl - 0.618).abs() < 0.01 {
+                        220
+                    } else {
+                        145
+                    };
+                    let col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+                    plot_painter.line_segment(
+                        [Pos2::new(x1.min(x2), y), Pos2::new(x1.max(x2), y)],
+                        Stroke::new(1.1, col),
+                    );
+                    plot_painter.text(
+                        Pos2::new(x1.min(x2) + 4.0, y - 2.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("{:.1}%  {}", lvl * 100.0, specs.format_price(price)),
+                        FontId::monospace(10.0),
+                        col,
+                    );
+                }
+            }
+            Drawing::Text { at, text, color } => {
+                let p = Pos2::new(time_to_x(at.time), price_to_y(at.price));
+                plot_painter.text(
+                    p,
+                    Align2::LEFT_CENTER,
+                    text,
+                    FontId::proportional(13.0),
+                    *color,
+                );
+            }
+            Drawing::Shape { kind, a, b, color } => {
+                let p1 = Pos2::new(time_to_x(a.time), price_to_y(a.price));
+                let p2 = Pos2::new(time_to_x(b.time), price_to_y(b.price));
+                let s_rect = Rect::from_two_pos(p1, p2);
+                let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30);
+                let stroke = Stroke::new(1.4, *color);
+                match kind {
+                    ShapeKind::Rectangle => {
+                        plot_painter.rect_filled(s_rect, 1.0, fill);
+                        plot_painter.rect_stroke(s_rect, 1.0, stroke);
+                    }
+                    ShapeKind::Triangle => {
+                        let pts = vec![
+                            Pos2::new(s_rect.center().x, s_rect.top()),
+                            s_rect.right_bottom(),
+                            s_rect.left_bottom(),
+                        ];
+                        plot_painter.add(Shape::convex_polygon(pts, fill, stroke));
+                    }
+                    ShapeKind::Circle => {
+                        let r = (s_rect.width().max(s_rect.height()) * 0.5).max(4.0);
+                        plot_painter.circle(s_rect.center(), r, fill, stroke);
+                    }
+                }
+            }
+        }
+    }
+
+    // Active RR planning tool
+    if let Some(rr) = &state.rr_plan {
+        let box_left = plot_rect.min.x + plot_rect.width() * 0.58;
+        let box_right = plot_rect.max.x - 8.0;
+        let y_entry = price_to_y(rr.entry);
+        let y_sl = price_to_y(rr.sl);
+        let y_tp = price_to_y(rr.tp);
+
+        let tp_rect = Rect::from_min_max(
+            Pos2::new(box_left, y_entry.min(y_tp)),
+            Pos2::new(box_right, y_entry.max(y_tp)),
+        );
+        let sl_rect = Rect::from_min_max(
+            Pos2::new(box_left, y_entry.min(y_sl)),
+            Pos2::new(box_right, y_entry.max(y_sl)),
+        );
+
+        plot_painter.rect_filled(tp_rect, 2.0, Color32::from_rgba_unmultiplied(46, 204, 113, 42));
+        plot_painter.rect_stroke(tp_rect, 2.0, Stroke::new(1.0, TP_COLOR));
+        plot_painter.rect_filled(sl_rect, 2.0, Color32::from_rgba_unmultiplied(231, 76, 60, 42));
+        plot_painter.rect_stroke(sl_rect, 2.0, Stroke::new(1.0, SL_COLOR));
+        plot_painter.line_segment(
+            [Pos2::new(box_left, y_entry), Pos2::new(box_right, y_entry)],
+            Stroke::new(1.6, Color32::from_rgb(220, 230, 245)),
+        );
+
+        let risk_usd = rr.risk_amount(specs, lots);
+        let reward_usd = rr.reward_amount(specs, lots);
+        let risk_pct = if balance > 0.0 {
+            risk_usd / balance * 100.0
+        } else {
+            0.0
+        };
+        let rr_ratio = rr
+            .risk_reward()
+            .map(|r| format!("1:{:.2}", r))
+            .unwrap_or_else(|| "n/a".to_string());
+
+        plot_painter.text(
+            Pos2::new(box_left + 8.0, y_tp + if y_tp < y_entry { 12.0 } else { -12.0 }),
+            Align2::LEFT_CENTER,
+            format!("TP {} (+${:.2})", specs.format_price(rr.tp), reward_usd),
+            FontId::monospace(11.0),
+            TP_COLOR,
+        );
+        plot_painter.text(
+            Pos2::new(box_left + 8.0, y_sl + if y_sl > y_entry { -12.0 } else { 12.0 }),
+            Align2::LEFT_CENTER,
+            format!(
+                "SL {} (-${:.2} / {:.2}%)",
+                specs.format_price(rr.sl),
+                risk_usd,
+                risk_pct
+            ),
+            FontId::monospace(11.0),
+            SL_COLOR,
+        );
+        plot_painter.text(
+            Pos2::new(box_left + 8.0, y_entry - 10.0),
+            Align2::LEFT_CENTER,
+            format!(
+                "{} PLAN  {}  R:R {}",
+                rr.side.label(),
+                specs.format_price(rr.entry),
+                rr_ratio
+            ),
+            FontId::monospace(11.0),
+            Color32::WHITE,
+        );
+
+        for (y, col) in [(y_tp, TP_COLOR), (y_entry, Color32::WHITE), (y_sl, SL_COLOR)] {
+            plot_painter.circle_filled(Pos2::new(box_left, y), 4.5, col);
+        }
+    }
+
+    // Open positions (Entry, draggable SL, draggable TP)
+    for pos in positions {
+        let entry_color = match pos.side {
+            OrderSide::Buy => ENTRY_BUY_COLOR,
+            OrderSide::Sell => ENTRY_SELL_COLOR,
+        };
+        let exit_px = match pos.side {
+            OrderSide::Buy => live_bid,
+            OrderSide::Sell => live_ask,
+        };
+        let y_entry = price_to_y(pos.entry_price);
+        let float_pnl = specs.pnl(pos.side, pos.lots, pos.entry_price, exit_px);
+        plot_painter.line_segment(
+            [Pos2::new(plot_rect.min.x, y_entry), Pos2::new(plot_rect.max.x, y_entry)],
+            Stroke::new(1.5, entry_color),
+        );
+        draw_tag_pill(
+            &plot_painter,
+            Pos2::new(plot_rect.min.x + 8.0, y_entry - 10.0),
+            &format!("#{} {} {:.2}  {:+.2}", pos.id, pos.side.label(), pos.lots, float_pnl),
+            entry_color,
+        );
+
+        if let Some(sl) = pos.sl {
+            let y_sl = price_to_y(sl);
+            let sl_pnl = specs.pnl(pos.side, pos.lots, pos.entry_price, sl);
+            draw_dashed_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, y_sl, SL_COLOR, 1.3);
+            draw_tag_pill(
+                &plot_painter,
+                Pos2::new(plot_rect.min.x + 8.0, y_sl - 10.0),
+                &format!("SL #{} ({:+.2})", pos.id, sl_pnl),
+                SL_COLOR,
+            );
+            draw_price_badge(
+                &painter,
+                plot_rect.max.x + 2.0,
+                y_sl,
+                price_axis_w - 4.0,
+                &specs.format_price(sl),
+                SL_COLOR,
+                Color32::WHITE,
+            );
+        }
+
+        if let Some(tp) = pos.tp {
+            let y_tp = price_to_y(tp);
+            let tp_pnl = specs.pnl(pos.side, pos.lots, pos.entry_price, tp);
+            draw_dashed_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, y_tp, TP_COLOR, 1.3);
+            draw_tag_pill(
+                &plot_painter,
+                Pos2::new(plot_rect.min.x + 8.0, y_tp - 10.0),
+                &format!("TP #{} ({:+.2})", pos.id, tp_pnl),
+                TP_COLOR,
+            );
+            draw_price_badge(
+                &painter,
+                plot_rect.max.x + 2.0,
+                y_tp,
+                price_axis_w - 4.0,
+                &specs.format_price(tp),
+                TP_COLOR,
+                Color32::BLACK,
+            );
+        }
+    }
+
+    // Measure overlay
+    if let (Some((i1, p1)), Some((i2, p2))) = (state.measure_start, state.measure_end) {
+        let local1 = i1 as isize - start_idx as isize;
+        let local2 = i2 as isize - start_idx as isize;
+        let x1 = (plot_rect.min.x + (local1 as f32 + 0.5) * bar_slot_w)
+            .clamp(plot_rect.min.x, plot_rect.max.x);
+        let x2 = (plot_rect.min.x + (local2 as f32 + 0.5) * bar_slot_w)
+            .clamp(plot_rect.min.x, plot_rect.max.x);
+        let y1 = price_to_y(p1);
+        let y2 = price_to_y(p2);
+        let m_rect = Rect::from_two_pos(Pos2::new(x1, y1), Pos2::new(x2, y2));
+        let col = if p2 >= p1 { BULL_COLOR } else { BEAR_COLOR };
+        plot_painter.rect_filled(
+            m_rect,
+            2.0,
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 35),
+        );
+        plot_painter.rect_stroke(m_rect, 2.0, Stroke::new(1.0, col));
+        let diff = p2 - p1;
+        let points = (diff / specs.point).round();
+        let bars_count = i1.abs_diff(i2);
+        let pct = if p1.abs() > f64::EPSILON {
+            diff / p1 * 100.0
+        } else {
+            0.0
+        };
+        draw_tag_pill(
+            &plot_painter,
+            Pos2::new(m_rect.center().x - 65.0, m_rect.top() - 16.0),
+            &format!(
+                "{:+.*} ({:+.0} pts, {:.2}%, {} bars)",
+                specs.digits as usize, diff, points, pct, bars_count
+            ),
+            col,
+        );
+    }
+
+    // Crosshair & legend
+    let mut legend_bar = cur_bar;
+    if let Some(hover) = response.hover_pos() {
+        if plot_rect.contains(hover) {
+            let abs_i = x_to_abs_idx(hover.x);
+            legend_bar = &bars[abs_i];
+            let hover_price = y_to_price(hover.y);
+            let show_cross = state.tool == ChartTool::Crosshair
+                || state.tool == ChartTool::Cursor
+                || state.tool == ChartTool::HorizontalLine
+                || state.tool == ChartTool::VerticalLine;
+            if show_cross {
+                plot_painter.line_segment(
+                    [Pos2::new(plot_rect.min.x, hover.y), Pos2::new(plot_rect.max.x, hover.y)],
+                    Stroke::new(1.0, CROSSHAIR_COLOR),
+                );
+                plot_painter.line_segment(
+                    [Pos2::new(hover.x, plot_rect.min.y), Pos2::new(hover.x, plot_rect.max.y)],
+                    Stroke::new(1.0, CROSSHAIR_COLOR),
+                );
+                draw_price_badge(
+                    &painter,
+                    plot_rect.max.x + 2.0,
+                    hover.y,
+                    price_axis_w - 4.0,
+                    &specs.format_price(hover_price),
+                    Color32::from_rgb(70, 80, 98),
+                    Color32::WHITE,
+                );
+            }
+        }
+    }
+
+    painter.text(
+        plot_rect.min + Vec2::new(8.0, 2.0),
+        Align2::LEFT_TOP,
+        format!(
+            "{}  {}  O:{}  H:{}  L:{}  C:{}  Ticks:{}  Bid:{} Ask:{}",
+            specs.symbol,
+            legend_bar.format_time(),
+            specs.format_price(legend_bar.open),
+            specs.format_price(legend_bar.high),
+            specs.format_price(legend_bar.low),
+            specs.format_price(legend_bar.close),
+            legend_bar.tick_volume,
+            specs.format_price(live_bid),
+            specs.format_price(live_ask),
+        ),
+        FontId::monospace(11.0),
+        Color32::from_rgb(205, 214, 228),
+    );
+
+    output
+}
+
+fn hit_test_drag_target(
+    pos: Pos2,
+    plot_rect: Rect,
+    positions: &[Position],
+    rr_plan: &Option<RrPlan>,
+    price_to_y: &impl Fn(f64) -> f32,
+) -> Option<DragTarget> {
+    if !plot_rect.contains(pos) {
+        return None;
+    }
+    let tol = 7.0;
+
+    if let Some(rr) = rr_plan {
+        let box_left = plot_rect.min.x + plot_rect.width() * 0.58;
+        if pos.x >= box_left - 12.0 {
+            if (pos.y - price_to_y(rr.tp)).abs() <= tol {
+                return Some(DragTarget::RrTp);
+            }
+            if (pos.y - price_to_y(rr.sl)).abs() <= tol {
+                return Some(DragTarget::RrSl);
+            }
+            if (pos.y - price_to_y(rr.entry)).abs() <= tol {
+                return Some(DragTarget::RrEntry);
+            }
+        }
+    }
+
+    for p in positions {
+        if let Some(sl) = p.sl {
+            if (pos.y - price_to_y(sl)).abs() <= tol {
+                return Some(DragTarget::PositionSl(p.id));
+            }
+        }
+        if let Some(tp) = p.tp {
+            if (pos.y - price_to_y(tp)).abs() <= tol {
+                return Some(DragTarget::PositionTp(p.id));
+            }
+        }
+        if (pos.y - price_to_y(p.entry_price)).abs() <= tol {
+            return Some(DragTarget::PositionEntry(p.id));
+        }
+    }
+
+    Some(DragTarget::PanPlot)
+}
+
+fn draw_dashed_hline(
+    painter: &egui::Painter,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    color: Color32,
+    width: f32,
+) {
+    let dash = 6.0;
+    let gap = 4.0;
+    let mut x = x_start;
+    while x < x_end {
+        let seg_end = (x + dash).min(x_end);
+        painter.line_segment(
+            [Pos2::new(x, y), Pos2::new(seg_end, y)],
+            Stroke::new(width, color),
+        );
+        x += dash + gap;
+    }
+}
+
+fn draw_price_badge(
+    painter: &egui::Painter,
+    x: f32,
+    y: f32,
+    width: f32,
+    text: &str,
+    bg: Color32,
+    fg: Color32,
+) {
+    let rect = Rect::from_min_size(Pos2::new(x, y - 9.0), Vec2::new(width, 18.0));
+    painter.rect_filled(rect, 3.0, bg);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::monospace(11.0),
+        fg,
+    );
+}
+
+fn draw_tag_pill(painter: &egui::Painter, top_left: Pos2, text: &str, color: Color32) {
+    let approx_w = (text.len() as f32 * 6.8 + 10.0).max(40.0);
+    let rect = Rect::from_min_size(top_left, Vec2::new(approx_w, 16.0));
+    painter.rect_filled(
+        rect,
+        3.0,
+        Color32::from_rgba_unmultiplied(16, 19, 25, 220),
+    );
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.0, color));
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::monospace(10.0),
+        color,
+    );
+}
+
+/// Renders an MT5-style vector icon button so it never shows missing Unicode boxes (`□`).
+pub fn tool_icon_button(ui: &mut Ui, tool: ChartTool, selected: bool, tooltip: &str) -> bool {
+    let size = Vec2::new(28.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_text(tooltip);
+
+    let bg = if selected {
+        Color32::from_rgb(35, 85, 130)
+    } else if resp.hovered() {
+        Color32::from_rgb(44, 50, 62)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if selected {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(76, 154, 255)
+    };
+    let stroke = Stroke::new(1.6, fg);
+
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 3.0, bg);
+    if selected {
+        p.rect_stroke(rect, 3.0, Stroke::new(1.0, Color32::from_rgb(130, 190, 255)));
+    }
+
+    let c = rect.center();
+    let r = 6.5;
+    match tool {
+        ChartTool::Cursor => {
+            let pts = vec![
+                Pos2::new(c.x - 4.0, c.y - 6.0),
+                Pos2::new(c.x - 4.0, c.y + 5.5),
+                Pos2::new(c.x - 0.5, c.y + 2.5),
+                Pos2::new(c.x + 2.5, c.y + 6.5),
+                Pos2::new(c.x + 4.0, c.y + 5.5),
+                Pos2::new(c.x + 1.0, c.y + 1.5),
+                Pos2::new(c.x + 5.0, c.y + 1.0),
+            ];
+            p.add(Shape::convex_polygon(pts, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 80), stroke));
+        }
+        ChartTool::Crosshair => {
+            p.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], stroke);
+            p.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], stroke);
+            p.circle(c, 2.5, BG_COLOR, stroke);
+        }
+        ChartTool::VerticalLine => {
+            p.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], stroke);
+            p.circle(c, 2.3, BG_COLOR, stroke);
+        }
+        ChartTool::HorizontalLine => {
+            p.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], stroke);
+            p.circle(c, 2.3, BG_COLOR, stroke);
+        }
+        ChartTool::Trendline => {
+            let a = Pos2::new(c.x - 5.5, c.y + 5.0);
+            let b = Pos2::new(c.x + 5.5, c.y - 5.0);
+            p.line_segment([a, b], stroke);
+            p.circle(a, 2.0, BG_COLOR, stroke);
+            p.circle(b, 2.0, BG_COLOR, stroke);
+        }
+        ChartTool::Channel => {
+            let a1 = Pos2::new(c.x - 6.0, c.y + 2.5);
+            let b1 = Pos2::new(c.x + 2.0, c.y - 5.5);
+            let a2 = Pos2::new(c.x - 2.0, c.y + 5.5);
+            let b2 = Pos2::new(c.x + 6.0, c.y - 2.5);
+            p.line_segment([a1, b1], stroke);
+            p.line_segment([a2, b2], stroke);
+            p.circle(a1, 1.8, BG_COLOR, stroke);
+            p.circle(b1, 1.8, BG_COLOR, stroke);
+            p.circle(a2, 1.8, BG_COLOR, stroke);
+        }
+        ChartTool::Fibonacci => {
+            for (dy, dot_x) in [(-5.0, Some(3.0)), (-1.5, None), (2.0, None), (5.5, Some(-4.0))] {
+                let y = c.y + dy;
+                p.line_segment([Pos2::new(c.x - 6.5, y), Pos2::new(c.x + 6.5, y)], stroke);
+                if let Some(dx) = dot_x {
+                    p.circle(Pos2::new(c.x + dx, y), 1.9, BG_COLOR, stroke);
+                }
+            }
+        }
+        ChartTool::Text => {
+            p.text(c, Align2::CENTER_CENTER, "T", FontId::proportional(15.0), fg);
+        }
+        _ => {}
+    }
+
+    resp.clicked()
+}
