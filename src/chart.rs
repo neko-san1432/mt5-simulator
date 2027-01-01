@@ -118,6 +118,10 @@ pub struct ChartState {
     drag_start_y_scale: f64,
     drag_start_y_pan: f64,
     drag_price_span_snapshot: f64,
+    /// Frozen Y-axis bounds while dragging a position's Entry/SL/TP so the chart doesn't rescale.
+    frozen_y_bounds: Option<(f64, f64)>,
+    /// Live preview price while dragging a position's Entry/SL/TP (committed only on release).
+    pos_drag_price: Option<f64>,
 }
 
 impl Default for ChartState {
@@ -143,6 +147,8 @@ impl Default for ChartState {
             drag_start_y_scale: 1.0,
             drag_start_y_pan: 0.0,
             drag_price_span_snapshot: 10.0,
+            frozen_y_bounds: None,
+            pos_drag_price: None,
         }
     }
 }
@@ -178,6 +184,7 @@ impl ChartState {
 
 pub struct ChartOutput {
     pub sl_tp_modified: Option<(u64, Option<f64>, Option<f64>)>,
+    pub close_position_id: Option<u64>,
     pub rr_plan_changed: bool,
 }
 
@@ -207,6 +214,7 @@ pub fn show_chart(
 ) -> ChartOutput {
     let mut output = ChartOutput {
         sl_tp_modified: None,
+        close_position_id: None,
         rr_plan_changed: false,
     };
 
@@ -310,39 +318,48 @@ pub fn show_chart(
     let bar_slot_w = plot_rect.width() / total_slots as f32;
     let body_w = (bar_slot_w * 0.65).clamp(2.0, 18.0);
 
-    // Compute auto price bounds
-    let mut min_p = f64::INFINITY;
-    let mut max_p = f64::NEG_INFINITY;
-    for b in slice {
-        min_p = min_p.min(b.low);
-        max_p = max_p.max(b.high);
-    }
-    for pos in positions {
-        min_p = min_p.min(pos.entry_price);
-        max_p = max_p.max(pos.entry_price);
-        if let Some(sl) = pos.sl {
-            min_p = min_p.min(sl);
-            max_p = max_p.max(sl);
+    // Compute auto price bounds — or keep them frozen while placing/adjusting position SL/TP.
+    let (mut min_p, mut max_p) = if let Some(bounds) = state.frozen_y_bounds {
+        bounds
+    } else {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for b in slice {
+            lo = lo.min(b.low);
+            hi = hi.max(b.high);
         }
-        if let Some(tp) = pos.tp {
-            min_p = min_p.min(tp);
-            max_p = max_p.max(tp);
+        for pos in positions {
+            lo = lo.min(pos.entry_price);
+            hi = hi.max(pos.entry_price);
+            if let Some(sl) = pos.sl {
+                lo = lo.min(sl);
+                hi = hi.max(sl);
+            }
+            if let Some(tp) = pos.tp {
+                lo = lo.min(tp);
+                hi = hi.max(tp);
+            }
         }
-    }
-    if let Some(rr) = &state.rr_plan {
-        min_p = min_p.min(rr.entry).min(rr.sl).min(rr.tp);
-        max_p = max_p.max(rr.entry).max(rr.sl).max(rr.tp);
-    }
-    if !min_p.is_finite() || !max_p.is_finite() {
-        return output;
-    }
-
-    let base_span = (max_p - min_p).max(specs.point * 25.0);
-    let mid_p = (min_p + max_p) * 0.5;
-    let scaled_span = (base_span * 1.16) / state.y_scale.clamp(0.1, 20.0);
-    min_p = mid_p - scaled_span * 0.5 + state.y_pan_offset;
-    max_p = mid_p + scaled_span * 0.5 + state.y_pan_offset;
+        if let Some(rr) = &state.rr_plan {
+            lo = lo.min(rr.entry).min(rr.sl).min(rr.tp);
+            hi = hi.max(rr.entry).max(rr.sl).max(rr.tp);
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return output;
+        }
+        let base_span = (hi - lo).max(specs.point * 25.0);
+        let mid_p = (lo + hi) * 0.5;
+        let scaled_span = (base_span * 1.16) / state.y_scale.clamp(0.1, 20.0);
+        (
+            mid_p - scaled_span * 0.5 + state.y_pan_offset,
+            mid_p + scaled_span * 0.5 + state.y_pan_offset,
+        )
+    };
     let price_span = (max_p - min_p).max(specs.point * 5.0);
+    // Re-bind immutable copies for closures
+    let _ = (&mut min_p, &mut max_p);
+    let min_p = min_p;
+    let max_p = max_p;
 
     let price_to_y = |price: f64| -> f32 {
         let t = ((price - min_p) / price_span) as f32;
@@ -573,13 +590,25 @@ pub fn show_chart(
                         state.active_drag = Some(DragTarget::DrawingB(idx));
                     }
                     _ => {
-                        state.active_drag = hit_test_drag_target(
+                        let target = hit_test_drag_target(
                             pos,
                             plot_rect,
                             positions,
                             &state.rr_plan,
                             &price_to_y,
                         );
+                        if matches!(
+                            target,
+                            Some(
+                                DragTarget::PositionEntry(_)
+                                    | DragTarget::PositionSl(_)
+                                    | DragTarget::PositionTp(_)
+                            )
+                        ) {
+                            state.frozen_y_bounds = Some((min_p, max_p));
+                            state.pos_drag_price = Some(round_price(y_to_price(pos.y)));
+                        }
+                        state.active_drag = target;
                     }
                 }
             }
@@ -615,31 +644,10 @@ pub fn show_chart(
                         state.y_pan_offset = state.drag_start_y_pan + price_delta;
                     }
                 }
-                DragTarget::PositionEntry(id) => {
-                    let target_px = round_price(y_to_price(pos.y));
-                    if let Some(p) = positions.iter().find(|p| p.id == id) {
-                        let is_tp = match p.side {
-                            OrderSide::Buy => target_px > p.entry_price,
-                            OrderSide::Sell => target_px < p.entry_price,
-                        };
-                        if is_tp {
-                            output.sl_tp_modified = Some((id, p.sl, Some(target_px)));
-                        } else {
-                            output.sl_tp_modified = Some((id, Some(target_px), p.tp));
-                        }
-                    }
-                }
-                DragTarget::PositionSl(id) => {
-                    let new_sl = round_price(y_to_price(pos.y));
-                    if let Some(p) = positions.iter().find(|p| p.id == id) {
-                        output.sl_tp_modified = Some((id, Some(new_sl), p.tp));
-                    }
-                }
-                DragTarget::PositionTp(id) => {
-                    let new_tp = round_price(y_to_price(pos.y));
-                    if let Some(p) = positions.iter().find(|p| p.id == id) {
-                        output.sl_tp_modified = Some((id, p.sl, Some(new_tp)));
-                    }
+                DragTarget::PositionEntry(_)
+                | DragTarget::PositionSl(_)
+                | DragTarget::PositionTp(_) => {
+                    state.pos_drag_price = Some(round_price(y_to_price(pos.y)));
                 }
                 DragTarget::RrEntry => {
                     if let Some(rr) = state.rr_plan.as_mut() {
@@ -686,10 +694,68 @@ pub fn show_chart(
     }
 
     if response.drag_stopped() {
+        // Commit position SL/TP only once the user releases the mouse button.
+        if let (Some(drag), Some(drop_px)) = (state.active_drag, state.pos_drag_price) {
+            match drag {
+                DragTarget::PositionEntry(id) => {
+                    if let Some(p) = positions.iter().find(|p| p.id == id) {
+                        let diff = drop_px - p.entry_price;
+                        if diff.abs() > specs.point * 2.0 {
+                            let is_tp = match p.side {
+                                OrderSide::Buy => diff > 0.0,
+                                OrderSide::Sell => diff < 0.0,
+                            };
+                            if is_tp {
+                                output.sl_tp_modified = Some((id, p.sl, Some(drop_px)));
+                            } else {
+                                output.sl_tp_modified = Some((id, Some(drop_px), p.tp));
+                            }
+                        }
+                    }
+                }
+                DragTarget::PositionSl(id) => {
+                    if let Some(p) = positions.iter().find(|p| p.id == id) {
+                        let diff = drop_px - p.entry_price;
+                        if diff.abs() > specs.point * 2.0 {
+                            let is_tp = match p.side {
+                                OrderSide::Buy => diff > 0.0,
+                                OrderSide::Sell => diff < 0.0,
+                            };
+                            if is_tp {
+                                // Dragged existing SL to TP side -> replace TP, remove old SL
+                                output.sl_tp_modified = Some((id, None, Some(drop_px)));
+                            } else {
+                                output.sl_tp_modified = Some((id, Some(drop_px), p.tp));
+                            }
+                        }
+                    }
+                }
+                DragTarget::PositionTp(id) => {
+                    if let Some(p) = positions.iter().find(|p| p.id == id) {
+                        let diff = drop_px - p.entry_price;
+                        if diff.abs() > specs.point * 2.0 {
+                            let is_tp = match p.side {
+                                OrderSide::Buy => diff > 0.0,
+                                OrderSide::Sell => diff < 0.0,
+                            };
+                            if is_tp {
+                                output.sl_tp_modified = Some((id, p.sl, Some(drop_px)));
+                            } else {
+                                // Dragged existing TP to SL side -> replace SL, remove old TP
+                                output.sl_tp_modified = Some((id, Some(drop_px), None));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if matches!(state.active_drag, Some(DragTarget::DrawingB(_))) {
             state.tool = ChartTool::Cursor;
         }
         state.active_drag = None;
+        state.frozen_y_bounds = None;
+        state.pos_drag_price = None;
     }
 
     // Single-click placement tools
@@ -948,7 +1014,16 @@ pub fn show_chart(
         }
     }
 
-    // Open positions (Entry, draggable SL, draggable TP)
+    // Open positions (Entry, close 'x' button, draggable SL, draggable TP)
+    let mut hovering_close_btn = false;
+    let mut hovering_pos_line = false;
+    let hover_pos = response.hover_pos();
+    let click_pos = if response.clicked() {
+        response.interact_pointer_pos()
+    } else {
+        None
+    };
+
     for pos in positions {
         let entry_color = match pos.side {
             OrderSide::Buy => ENTRY_BUY_COLOR,
@@ -964,14 +1039,63 @@ pub fn show_chart(
             [Pos2::new(plot_rect.min.x, y_entry), Pos2::new(plot_rect.max.x, y_entry)],
             Stroke::new(1.5, entry_color),
         );
-        draw_tag_pill(
+        let label = format!("#{} {} {:.2}  {:+.2}", pos.id, pos.side.label(), pos.lots, float_pnl);
+        let pill_rect = draw_tag_pill(
             &plot_painter,
             Pos2::new(plot_rect.min.x + 8.0, y_entry - 10.0),
-            &format!("#{} {} {:.2}  {:+.2}", pos.id, pos.side.label(), pos.lots, float_pnl),
+            &label,
             entry_color,
         );
 
-        if let Some(sl) = pos.sl {
+        let close_rect = Rect::from_min_size(
+            Pos2::new(pill_rect.max.x + 2.0, pill_rect.min.y),
+            Vec2::new(18.0, pill_rect.height()),
+        );
+        let is_close_hovered = hover_pos.is_some_and(|p| close_rect.contains(p));
+        if is_close_hovered {
+            hovering_close_btn = true;
+        }
+        let close_bg = if is_close_hovered {
+            SL_COLOR
+        } else {
+            Color32::from_rgba_unmultiplied(16, 19, 25, 225)
+        };
+        let close_fg = if is_close_hovered {
+            Color32::WHITE
+        } else {
+            entry_color
+        };
+        plot_painter.rect_filled(close_rect, 3.0, close_bg);
+        plot_painter.rect_stroke(close_rect, 3.0, Stroke::new(1.0, if is_close_hovered { SL_COLOR } else { entry_color }));
+        let xc = close_rect.center();
+        let xr = 3.5;
+        plot_painter.line_segment(
+            [Pos2::new(xc.x - xr, xc.y - xr), Pos2::new(xc.x + xr, xc.y + xr)],
+            Stroke::new(1.4, close_fg),
+        );
+        plot_painter.line_segment(
+            [Pos2::new(xc.x + xr, xc.y - xr), Pos2::new(xc.x - xr, xc.y + xr)],
+            Stroke::new(1.4, close_fg),
+        );
+
+        if let Some(cp) = click_pos {
+            if close_rect.contains(cp) {
+                output.close_position_id = Some(pos.id);
+            }
+        }
+
+        if let Some(hp) = hover_pos {
+            if plot_rect.contains(hp) && !is_close_hovered {
+                if (hp.y - y_entry).abs() <= 7.0 {
+                    hovering_pos_line = true;
+                }
+            }
+        }
+
+        let hide_sl = matches!(state.active_drag, Some(DragTarget::PositionSl(id)) if id == pos.id);
+        let hide_tp = matches!(state.active_drag, Some(DragTarget::PositionTp(id)) if id == pos.id);
+
+        if let Some(sl) = pos.sl.filter(|_| !hide_sl) {
             let y_sl = price_to_y(sl);
             let sl_pnl = specs.pnl(pos.side, pos.lots, pos.entry_price, sl);
             draw_dashed_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, y_sl, SL_COLOR, 1.3);
@@ -990,9 +1114,14 @@ pub fn show_chart(
                 SL_COLOR,
                 Color32::WHITE,
             );
+            if let Some(hp) = hover_pos {
+                if plot_rect.contains(hp) && (hp.y - y_sl).abs() <= 7.0 {
+                    hovering_pos_line = true;
+                }
+            }
         }
 
-        if let Some(tp) = pos.tp {
+        if let Some(tp) = pos.tp.filter(|_| !hide_tp) {
             let y_tp = price_to_y(tp);
             let tp_pnl = specs.pnl(pos.side, pos.lots, pos.entry_price, tp);
             draw_dashed_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, y_tp, TP_COLOR, 1.3);
@@ -1011,7 +1140,64 @@ pub fn show_chart(
                 TP_COLOR,
                 Color32::BLACK,
             );
+            if let Some(hp) = hover_pos {
+                if plot_rect.contains(hp) && (hp.y - y_tp).abs() <= 7.0 {
+                    hovering_pos_line = true;
+                }
+            }
         }
+
+        // Single live preview line while dragging Entry / SL / TP (committed only on release).
+        let is_dragging_this = matches!(
+            state.active_drag,
+            Some(DragTarget::PositionEntry(id) | DragTarget::PositionSl(id) | DragTarget::PositionTp(id))
+                if id == pos.id
+        );
+        if is_dragging_this {
+            if let Some(preview_px) = state.pos_drag_price {
+                let diff = preview_px - pos.entry_price;
+                if diff.abs() > specs.point * 2.0 {
+                    let is_tp = match pos.side {
+                        OrderSide::Buy => diff > 0.0,
+                        OrderSide::Sell => diff < 0.0,
+                    };
+                    let (col, fg, kind) = if is_tp {
+                        (TP_COLOR, Color32::BLACK, "TP")
+                    } else {
+                        (SL_COLOR, Color32::WHITE, "SL")
+                    };
+                    let py = price_to_y(preview_px);
+                    let est_pnl = specs.pnl(pos.side, pos.lots, pos.entry_price, preview_px);
+                    draw_dashed_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, py, col, 1.6);
+                    draw_tag_pill(
+                        &plot_painter,
+                        Pos2::new(plot_rect.min.x + 8.0, py - 10.0),
+                        &format!("{} #{} ({:+.2})", kind, pos.id, est_pnl),
+                        col,
+                    );
+                    draw_price_badge(
+                        &painter,
+                        plot_rect.max.x + 2.0,
+                        py,
+                        price_axis_w - 4.0,
+                        &specs.format_price(preview_px),
+                        col,
+                        fg,
+                    );
+                }
+            }
+        }
+    }
+
+    if hovering_close_btn {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    } else if hovering_pos_line
+        || matches!(
+            state.active_drag,
+            Some(DragTarget::PositionEntry(_) | DragTarget::PositionSl(_) | DragTarget::PositionTp(_))
+        )
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
     }
 
     // Measure overlay
@@ -1193,7 +1379,7 @@ fn draw_price_badge(
     );
 }
 
-fn draw_tag_pill(painter: &egui::Painter, top_left: Pos2, text: &str, color: Color32) {
+fn draw_tag_pill(painter: &egui::Painter, top_left: Pos2, text: &str, color: Color32) -> Rect {
     let approx_w = (text.len() as f32 * 6.8 + 10.0).max(40.0);
     let rect = Rect::from_min_size(top_left, Vec2::new(approx_w, 16.0));
     painter.rect_filled(
@@ -1209,6 +1395,7 @@ fn draw_tag_pill(painter: &egui::Painter, top_left: Pos2, text: &str, color: Col
         FontId::monospace(10.0),
         color,
     );
+    rect
 }
 
 /// Renders an MT5-style vector icon button so it never shows missing Unicode boxes (`□`).

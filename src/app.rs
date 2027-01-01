@@ -1599,7 +1599,7 @@ impl eframe::App for SimulatorApp {
             self.render_drawing_toolbar(ui);
             ui.separator();
 
-            if let (Some(ds), Some(tick)) = (&self.dataset, self.current_tick()) {
+            let chart_action = if let (Some(ds), Some(tick)) = (&self.dataset, self.current_tick()) {
                 let out = show_chart(
                     ui,
                     &mut self.chart_state,
@@ -1611,16 +1611,7 @@ impl eframe::App for SimulatorApp {
                     tick.bid,
                     tick.ask,
                 );
-                if let Some((id, new_sl, new_tp)) = out.sl_tp_modified {
-                    if let Some(pos) = self.account.positions.iter_mut().find(|p| p.id == id) {
-                        pos.sl = new_sl;
-                        pos.tp = new_tp;
-                        self.session_dirty = true;
-                    }
-                }
-                if out.rr_plan_changed {
-                    self.sync_order_inputs_from_rr();
-                }
+                Some((out, ds.specs.clone(), tick))
             } else {
                 let empty_specs = crate::model::SymbolSpecs::sample_xauusd();
                 show_chart(
@@ -1634,6 +1625,47 @@ impl eframe::App for SimulatorApp {
                     0.0,
                     0.0,
                 );
+                None
+            };
+
+            if let Some((out, specs, tick)) = chart_action {
+                if let Some((id, new_sl, new_tp)) = out.sl_tp_modified {
+                    if let Some(pos) = self.account.positions.iter_mut().find(|p| p.id == id) {
+                        pos.sl = new_sl;
+                        pos.tp = new_tp;
+                        self.session_dirty = true;
+                    }
+                }
+                if let Some(close_id) = out.close_position_id {
+                    if let Some(side) = self
+                        .account
+                        .positions
+                        .iter()
+                        .find(|p| p.id == close_id)
+                        .map(|p| p.side)
+                    {
+                        let exit_px = AccountState::exit_price_for(side, tick);
+                        if let Some(pnl) = self.account.close_position(
+                            close_id,
+                            &specs,
+                            exit_px,
+                            tick.time_sec(),
+                            CloseReason::Manual,
+                        ) {
+                            self.session_dirty = true;
+                            self.set_status(
+                                format!(
+                                    "Closed position #{} ({:+.2} {})",
+                                    close_id, pnl, specs.currency_profit
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                }
+                if out.rr_plan_changed {
+                    self.sync_order_inputs_from_rr();
+                }
             }
         });
 
