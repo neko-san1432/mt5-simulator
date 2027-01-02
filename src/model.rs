@@ -567,9 +567,11 @@ impl AccountState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RrPlan {
     pub side: OrderSide,
+    pub start_time: i64,
+    pub end_time: i64,
     pub entry: f64,
     pub sl: f64,
     pub tp: f64,

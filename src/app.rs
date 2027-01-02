@@ -1,4 +1,5 @@
 use crate::chart::{show_chart, tool_icon_button, ChartState, ChartTool, ShapeKind};
+use crate::indicators::{draw_wiki_diagram, wiki_for, IndicatorKind, IndicatorSettings};
 use crate::model::{
     build_bars_from_ticks, push_tick_to_bars, AccountState, Bar, CloseReason, Dataset, OrderSide,
     Tick, Timeframe,
@@ -12,10 +13,11 @@ use crate::picker::{analog_clock_picker, calendar_grid, date_picker_button, Date
 use crate::storage::{
     compute_missing_ranges, datasets_dir, delete_dataset_from_library, load_dataset_from_library,
     load_session, open_data_folder_in_explorer, save_merged_dataset_to_library, save_session,
-    SavedDatasetEntry, SessionState,
+    SavedDatasetEntry, SavedDrawings, SessionState,
 };
 use chrono::Local;
 use egui::{Color32, Pos2, Rect, RichText, ScrollArea, Ui, Vec2};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -42,6 +44,7 @@ pub struct SimulatorApp {
 
     // Local downloaded tick library & persistence
     catalog: Vec<SavedDatasetEntry>,
+    drawings_by_dataset: HashMap<String, SavedDrawings>,
     active_dataset_file: Option<String>,
     show_data_manager: bool,
     session_dirty: bool,
@@ -81,6 +84,10 @@ pub struct SimulatorApp {
 
     // Chart & UI state
     chart_state: ChartState,
+    ind_settings: IndicatorSettings,
+    show_indicators_window: bool,
+    show_wiki_window: bool,
+    wiki_selected: IndicatorKind,
     bottom_tab: BottomTab,
     status_message: String,
     status_is_error: bool,
@@ -130,6 +137,7 @@ impl SimulatorApp {
             start_date_input: "2025-01-02".to_string(),
             end_date_input: "2025-01-03".to_string(),
             catalog: Vec::new(),
+            drawings_by_dataset: HashMap::new(),
             active_dataset_file: None,
             show_data_manager: false,
             session_dirty: false,
@@ -161,6 +169,10 @@ impl SimulatorApp {
             sl_input: String::new(),
             tp_input: String::new(),
             chart_state: ChartState::default(),
+            ind_settings: IndicatorSettings::default(),
+            show_indicators_window: false,
+            show_wiki_window: false,
+            wiki_selected: IndicatorKind::Vwap,
             bottom_tab: BottomTab::Positions,
             status_message: scan_msg,
             status_is_error: false,
@@ -188,6 +200,7 @@ impl SimulatorApp {
             app.lots_input = sess.lots_input;
             app.account = sess.account;
             app.catalog = sess.catalog;
+            app.drawings_by_dataset = sess.drawings_by_dataset;
             app.active_dataset_file = sess.active_dataset_file.clone();
 
             if let Some(file_name) = sess.active_dataset_file {
@@ -196,6 +209,7 @@ impl SimulatorApp {
                         let max_idx = ds.ticks.len().saturating_sub(1);
                         app.current_tick_idx = sess.current_tick_idx.min(max_idx);
                         app.dataset = Some(ds);
+                        app.restore_drawings_for(&file_name);
                         app.refresh_bars_cache();
                         app.log(format!(
                             "Restored session: {} at tick {}/{}",
@@ -215,7 +229,29 @@ impl SimulatorApp {
         app
     }
 
+    fn save_current_drawings(&mut self) {
+        if let Some(fname) = &self.active_dataset_file {
+            self.drawings_by_dataset.insert(
+                fname.clone(),
+                SavedDrawings {
+                    drawings: self.chart_state.drawings.clone(),
+                    rr_plan: self.chart_state.rr_plan.clone(),
+                },
+            );
+        }
+    }
+
+    fn restore_drawings_for(&mut self, file_name: &str) {
+        if let Some(saved) = self.drawings_by_dataset.get(file_name) {
+            self.chart_state.drawings = saved.drawings.clone();
+            self.chart_state.rr_plan = saved.rr_plan.clone();
+        } else {
+            self.chart_state.clear_drawings();
+        }
+    }
+
     fn persist_session(&mut self) {
+        self.save_current_drawings();
         let selected_terminal_exe = self
             .terminals
             .get(self.selected_terminal)
@@ -233,6 +269,7 @@ impl SimulatorApp {
             lots_input: self.lots_input,
             account: self.account.clone(),
             catalog: self.catalog.clone(),
+            drawings_by_dataset: self.drawings_by_dataset.clone(),
         };
         if let Err(e) = save_session(&state) {
             self.log(format!("Session save warning: {}", e));
@@ -322,15 +359,36 @@ impl SimulatorApp {
     }
 
     fn apply_dataset(&mut self, mut ds: Dataset, save_to_lib: bool, existing_file: Option<String>) {
+        // Save drawings for the previously active dataset before switching.
+        self.save_current_drawings();
         ds.ensure_ticks();
         let mut merged_note = String::new();
         if save_to_lib {
             match save_merged_dataset_to_library(ds.clone(), &mut self.catalog) {
-                Ok((entry, merged_ds, merged_count)) => {
+                Ok((entry, merged_ds, replaced_files)) => {
                     ds = merged_ds;
-                    self.active_dataset_file = Some(entry.file_name);
-                    if merged_count > 0 {
-                        merged_note = format!(" [merged with {} existing file(s)]", merged_count);
+                    let new_name = entry.file_name.clone();
+                    // Migrate drawings from any superseded overlapping dataset file(s).
+                    let mut migrated = self
+                        .drawings_by_dataset
+                        .get(&new_name)
+                        .cloned()
+                        .unwrap_or_default();
+                    for old_name in &replaced_files {
+                        if let Some(old_saved) = self.drawings_by_dataset.remove(old_name) {
+                            migrated.drawings.extend(old_saved.drawings);
+                            if migrated.rr_plan.is_none() {
+                                migrated.rr_plan = old_saved.rr_plan;
+                            }
+                        }
+                    }
+                    if !migrated.drawings.is_empty() || migrated.rr_plan.is_some() {
+                        self.drawings_by_dataset.insert(new_name.clone(), migrated);
+                    }
+                    self.active_dataset_file = Some(new_name);
+                    if !replaced_files.is_empty() {
+                        merged_note =
+                            format!(" [merged with {} existing file(s)]", replaced_files.len());
                     }
                     self.log(format!(
                         "Saved ticks locally under {}{}",
@@ -367,7 +425,11 @@ impl SimulatorApp {
         self.refresh_bars_cache();
         self.is_playing = false;
         self.chart_state.reset_view();
-        self.chart_state.clear_drawings();
+        if let Some(fname) = self.active_dataset_file.clone() {
+            self.restore_drawings_for(&fname);
+        } else {
+            self.chart_state.clear_drawings();
+        }
         self.sl_input.clear();
         self.tp_input.clear();
         self.account.reset(self.parse_balance_input());
@@ -1161,9 +1223,11 @@ impl SimulatorApp {
             ui.separator();
             if ui.small_button("Undo").clicked() {
                 self.chart_state.undo_drawing();
+                self.session_dirty = true;
             }
             if ui.small_button("Clear").clicked() {
                 self.chart_state.clear_drawings();
+                self.session_dirty = true;
             }
             if ui
                 .small_button("Reset View")
@@ -1174,12 +1238,31 @@ impl SimulatorApp {
             }
             ui.checkbox(&mut self.chart_state.auto_follow, "Follow");
             ui.separator();
+            ui.toggle_value(&mut self.chart_state.show_grid, "Grid")
+                .on_hover_text("Toggle chart gridlines");
             ui.toggle_value(&mut self.chart_state.show_volume_profile, "Profile")
                 .on_hover_text("Toggle Visible-Range Volume Profile (POC / VAH / VAL)");
+            ui.toggle_value(&mut self.chart_state.show_footprint, "Footprint")
+                .on_hover_text("Toggle Footprint / Cluster candles (zoom in for Sell×Buy numbers)");
             ui.toggle_value(&mut self.chart_state.show_delta_cvd, "Delta/CVD")
                 .on_hover_text("Toggle Tick Delta & Cumulative Volume Delta sub-panel");
             ui.toggle_value(&mut self.chart_state.show_trade_history, "Trades")
                 .on_hover_text("Toggle closed trade history markers on the chart");
+            ui.separator();
+            if ui
+                .button("Indicators")
+                .on_hover_text("Configure all statistical overlays & oscillators")
+                .clicked()
+            {
+                self.show_indicators_window = !self.show_indicators_window;
+            }
+            if ui
+                .button("Wiki")
+                .on_hover_text("Open Indicator Wiki with formulas & sample entry pictures")
+                .clicked()
+            {
+                self.show_wiki_window = !self.show_wiki_window;
+            }
         });
     }
 
@@ -1676,6 +1759,7 @@ impl SimulatorApp {
                 self.set_status(e, true);
             } else {
                 self.catalog.retain(|e| e.file_name != file_name);
+                self.drawings_by_dataset.remove(&file_name);
                 if self.active_dataset_file.as_deref() == Some(file_name.as_str()) {
                     self.clear_active_chart();
                 }
@@ -1873,6 +1957,7 @@ impl eframe::App for SimulatorApp {
                     &ds.specs,
                     &self.account.positions,
                     &self.account.closed_trades,
+                    &self.ind_settings,
                     self.lots_input,
                     self.account.balance,
                     tick.bid,
@@ -1890,6 +1975,7 @@ impl eframe::App for SimulatorApp {
                     &empty_specs,
                     &[],
                     &[],
+                    &self.ind_settings,
                     self.lots_input,
                     self.account.balance,
                     0.0,
@@ -1936,11 +2022,22 @@ impl eframe::App for SimulatorApp {
                 if out.rr_plan_changed {
                     self.sync_order_inputs_from_rr();
                 }
+                if out.drawings_changed {
+                    self.session_dirty = true;
+                }
             }
         });
 
         if self.show_data_manager {
             self.render_data_manager_window(ctx);
+        }
+
+        if self.show_indicators_window {
+            self.render_indicators_window(ctx);
+        }
+
+        if self.show_wiki_window {
+            self.render_wiki_window(ctx);
         }
 
         if self.show_trace_window {
@@ -1954,5 +2051,259 @@ impl eframe::App for SimulatorApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_session();
+    }
+}
+
+impl SimulatorApp {
+    fn render_indicators_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_indicators_window;
+        let mut open_wiki_for: Option<IndicatorKind> = None;
+        let mut remove_id: Option<u64> = None;
+        let mut add_kind: Option<IndicatorKind> = None;
+
+        egui::Window::new("Indicators & Multi-Instance Stacking")
+            .open(&mut open)
+            .default_size(Vec2::new(500.0, 520.0))
+            .resizable(true)
+            .show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(format!(
+                            "Active Stack ({})",
+                            self.ind_settings.instances.len()
+                        ));
+                        if !self.ind_settings.instances.is_empty()
+                            && ui.small_button("Clear All").clicked()
+                        {
+                            self.ind_settings.instances.clear();
+                        }
+                    });
+                    ui.separator();
+
+                    if self.ind_settings.instances.is_empty() {
+                        ui.label(
+                            RichText::new("No indicators added yet. Click any '+ Add' button below — you can add the same indicator multiple times with different settings (e.g. EMA 20, EMA 50, EMA 200).")
+                                .small()
+                                .color(Color32::from_rgb(155, 165, 180)),
+                        );
+                    } else {
+                        for inst in &mut self.ind_settings.instances {
+                            ui.group(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut inst.enabled, "");
+
+                                    // Compact color picker button
+                                    let mut rgba = egui::Color32::from_rgba_unmultiplied(
+                                        inst.color[0],
+                                        inst.color[1],
+                                        inst.color[2],
+                                        inst.color[3],
+                                    );
+                                    if ui.color_edit_button_srgba(&mut rgba).changed() {
+                                        inst.color = [rgba.r(), rgba.g(), rgba.b(), rgba.a()];
+                                    }
+
+                                    ui.strong(inst.kind.short_label());
+
+                                    if inst.uses_period() {
+                                        ui.label("P:");
+                                        ui.add(
+                                            egui::DragValue::new(&mut inst.period)
+                                                .range(2..=500),
+                                        );
+                                    }
+                                    if inst.uses_mult() {
+                                        ui.label("σ/×:");
+                                        ui.add(
+                                            egui::DragValue::new(&mut inst.mult)
+                                                .range(0.2..=6.0)
+                                                .speed(0.1)
+                                                .max_decimals(1),
+                                        );
+                                    }
+                                    if inst.kind == IndicatorKind::Vwap {
+                                        ui.label("σ2:");
+                                        ui.add(
+                                            egui::DragValue::new(&mut inst.mult2)
+                                                .range(0.5..=6.0)
+                                                .speed(0.1)
+                                                .max_decimals(1),
+                                        );
+                                    }
+                                    if inst.kind == IndicatorKind::VarianceRatio {
+                                        ui.label("Lag:");
+                                        ui.add(egui::DragValue::new(&mut inst.lag).range(2..=16));
+                                    }
+
+                                    if ui.small_button("?").on_hover_text("Open Wiki").clicked() {
+                                        open_wiki_for = Some(inst.kind);
+                                    }
+                                    if ui
+                                        .small_button(
+                                            RichText::new("×")
+                                                .color(Color32::from_rgb(241, 116, 108)),
+                                        )
+                                        .on_hover_text("Remove instance")
+                                        .clicked()
+                                    {
+                                        remove_id = Some(inst.id);
+                                    }
+                                });
+                            });
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.strong("+ Add Price Overlay");
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        for kind in [
+                            IndicatorKind::Sma,
+                            IndicatorKind::Ema,
+                            IndicatorKind::Wma,
+                            IndicatorKind::Vwma,
+                            IndicatorKind::Vwap,
+                            IndicatorKind::BollingerBands,
+                            IndicatorKind::KeltnerChannels,
+                            IndicatorKind::Lsma,
+                            IndicatorKind::LinRegChannel,
+                        ] {
+                            if ui
+                                .button(format!("+ {}", kind.short_label()))
+                                .on_hover_text(kind.name())
+                                .clicked()
+                            {
+                                add_kind = Some(kind);
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.strong("+ Add Oscillator Sub-Panel (up to 3 shown at once)");
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        for kind in IndicatorKind::ALL {
+                            if !kind.is_oscillator() {
+                                continue;
+                            }
+                            if ui
+                                .button(format!("+ {}", kind.short_label()))
+                                .on_hover_text(kind.name())
+                                .clicked()
+                            {
+                                add_kind = Some(kind);
+                            }
+                        }
+                    });
+                });
+            });
+
+        if let Some(id) = remove_id {
+            self.ind_settings.remove(id);
+        }
+        if let Some(k) = add_kind {
+            self.ind_settings.add(k);
+        }
+        self.show_indicators_window = open;
+        if let Some(k) = open_wiki_for {
+            self.wiki_selected = k;
+            self.show_wiki_window = true;
+        }
+    }
+
+    fn render_wiki_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_wiki_window;
+
+        egui::Window::new("Indicator Wiki & Entry Guide")
+            .open(&mut open)
+            .default_size(Vec2::new(760.0, 500.0))
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Left column: searchable/grouped list of all indicators
+                    ui.vertical(|ui| {
+                        ui.set_width(220.0);
+                        ScrollArea::vertical()
+                            .id_salt("wiki_list_scroll")
+                            .max_height(450.0)
+                            .show(ui, |ui| {
+                                let mut last_cat = "";
+                                for kind in IndicatorKind::ALL {
+                                    let cat = kind.category();
+                                    if cat != last_cat {
+                                        last_cat = cat;
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(cat)
+                                                .small()
+                                                .strong()
+                                                .color(Color32::from_rgb(130, 180, 255)),
+                                        );
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.wiki_selected == kind,
+                                            kind.short_label(),
+                                        )
+                                        .on_hover_text(kind.name())
+                                        .clicked()
+                                    {
+                                        self.wiki_selected = kind;
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.separator();
+
+                    // Right column: details, formula, entry diagram, proper usage
+                    ui.vertical(|ui| {
+                        ScrollArea::vertical()
+                            .id_salt("wiki_detail_scroll")
+                            .max_height(450.0)
+                            .show(ui, |ui| {
+                                let kind = self.wiki_selected;
+                                let entry = wiki_for(kind);
+
+                                ui.heading(kind.name());
+                                ui.label(
+                                    RichText::new(kind.category())
+                                        .small()
+                                        .color(Color32::from_rgb(150, 165, 190)),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(entry.summary);
+                                ui.add_space(6.0);
+
+                                ui.group(|ui| {
+                                    ui.label(RichText::new("Formula:").strong());
+                                    ui.monospace(entry.formula);
+                                });
+
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Sample Entry Setup:").strong());
+                                draw_wiki_diagram(ui, kind);
+
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("How to Enter:").strong());
+                                ui.label(entry.entry_guide);
+
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("SL / TP Placement:").strong());
+                                ui.label(entry.sl_tp_guide);
+
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Common Pitfall:")
+                                        .strong()
+                                        .color(Color32::from_rgb(245, 180, 90)),
+                                );
+                                ui.label(entry.pitfall);
+                            });
+                    });
+                });
+            });
+
+        self.show_wiki_window = open;
     }
 }

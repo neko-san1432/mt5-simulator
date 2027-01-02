@@ -1,8 +1,18 @@
-use crate::model::{AccountState, Dataset, Tick, Timeframe};
+use crate::chart::Drawing;
+use crate::model::{AccountState, Dataset, RrPlan, Tick, Timeframe};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedDrawings {
+    #[serde(default)]
+    pub drawings: Vec<Drawing>,
+    #[serde(default)]
+    pub rr_plan: Option<RrPlan>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedDatasetEntry {
@@ -29,6 +39,8 @@ pub struct SessionState {
     pub lots_input: f64,
     pub account: AccountState,
     pub catalog: Vec<SavedDatasetEntry>,
+    #[serde(default)]
+    pub drawings_by_dataset: HashMap<String, SavedDrawings>,
 }
 
 /// Returns `%APPDATA%\mt5-simulator` (or `./mt5-simulator-data` fallback).
@@ -132,11 +144,11 @@ pub fn merge_ticks(existing: &[Tick], incoming: &[Tick]) -> Vec<Tick> {
 }
 
 /// Merges `incoming` with any existing saved datasets for the same `(symbol, broker)`,
-/// writes one unified file, removes superseded old files, and returns `(entry, merged_dataset)`.
+/// writes one unified file, removes superseded old files, and returns `(entry, merged_dataset, replaced_files)`.
 pub fn save_merged_dataset_to_library(
     mut incoming: Dataset,
     catalog: &mut Vec<SavedDatasetEntry>,
-) -> Result<(SavedDatasetEntry, Dataset, usize), String> {
+) -> Result<(SavedDatasetEntry, Dataset, Vec<String>), String> {
     incoming.ensure_ticks();
     let target_sym = incoming.specs.symbol.trim().to_uppercase();
     let target_broker = if incoming.broker.trim().is_empty() {
@@ -155,11 +167,9 @@ pub fn save_merged_dataset_to_library(
         .collect();
 
     let mut existing_ticks = Vec::new();
-    let mut merged_count = 0_usize;
     for fname in &matching_files {
         if let Ok(old_ds) = load_dataset_from_library(fname) {
             existing_ticks.extend_from_slice(&old_ds.ticks);
-            merged_count += 1;
         }
     }
 
@@ -176,9 +186,11 @@ pub fn save_merged_dataset_to_library(
     let new_file_name = entry.file_name.clone();
 
     // Remove superseded old files so we don't keep overlapping duplicates
+    let mut replaced_files = Vec::new();
     for fname in matching_files {
         if fname != new_file_name {
             let _ = delete_dataset_from_library(&fname);
+            replaced_files.push(fname);
         }
     }
     catalog.retain(|e| {
@@ -189,7 +201,7 @@ pub fn save_merged_dataset_to_library(
     catalog.retain(|e| e.file_name != new_file_name);
     catalog.insert(0, entry.clone());
 
-    Ok((entry, incoming, merged_count))
+    Ok((entry, incoming, replaced_files))
 }
 
 /// Saves a pulled tick dataset into `%APPDATA%\mt5-simulator\data\` and returns its catalog entry.

@@ -1,5 +1,6 @@
 mod app;
 mod chart;
+mod indicators;
 mod model;
 mod mt5;
 mod picker;
